@@ -503,6 +503,12 @@ def cmd_interest(args: argparse.Namespace) -> int:
     return 0
 
 
+def _payee_map_option(company: dict) -> dict:
+    """auto_reconcile.payee_map（振込名義のキー→取引先ID）を、取引先IDを整数にそろえて読む。
+    消込と明細からの自動登録で共有する（消込の他の設定が壊れていても自動登録を止めないため）。"""
+    return {k: int(v) for k, v in ((company.get("auto_reconcile") or {}).get("payee_map") or {}).items()}
+
+
 def reconcile_options(company: dict) -> dict:
     """companies.json の任意項目 auto_reconcile を読む（既定は無効）。
     {"enabled", "execute"（false の間は当てる予定だけログに出す）, "payee_map"（振込名義のキー→取引先ID）, "limit"}。
@@ -512,7 +518,7 @@ def reconcile_options(company: dict) -> dict:
     opt = company.get("auto_reconcile") or {}
     return {"enabled": opt.get("enabled") is True and company.get("auto_post") is not False,
             "execute": opt.get("execute") is True,
-            "payee_map": {k: int(v) for k, v in (opt.get("payee_map") or {}).items()},
+            "payee_map": _payee_map_option(company),
             "limit": int(opt.get("limit", freee_reconcile.DEFAULT_LIMIT))}
 
 
@@ -528,8 +534,24 @@ def _append_reconcile_log(repo_root: str, instance: str, entry: dict) -> None:
         f.write(json.dumps(entry, ensure_ascii=False) + "\n")
 
 
-def _verify_reconciled(token: str, company_id: int, plan: dict) -> list:
-    """消込のあとに明細と取引を読み直し、想定と違う点を返す（空なら問題なし）。"""
+def _payment_matches(payment: dict, txn: dict, amount) -> bool:
+    """取引の決済1件が、明細（口座の種類・口座ID・日付）と予定した金額に合うか。
+    値が欠けていれば合わないとみなす（欠けた値どうしを一致と取り違えないため）。"""
+    wid, date_, pid, pdate = txn.get("walletable_id"), txn.get("date"), payment.get("from_walletable_id"), payment.get("date")
+    if wid is None or not date_ or pid is None or not pdate or amount is None or payment.get("amount") is None:
+        return False
+    wtype, ptype = txn.get("walletable_type"), payment.get("from_walletable_type")
+    if wtype and ptype and wtype != ptype:
+        return False
+    return str(pid) == str(wid) and pdate == date_ and int(payment["amount"]) == int(amount)
+
+
+def _verify_reconciled(token: str, company_id: int, plan: dict, *, require_payment: bool = False) -> list:
+    """消込のあとに明細と取引を読み直し、想定と違う点を返す（空なら問題なし）。
+
+    require_payment=True（409 で自分の消込か分からないとき）は、予定した取引の決済に、
+    その明細の口座・日付のものがあるかも確かめる。明細が別の取引に当たり、予定した取引も
+    別の入金で完済されている形を「済み」と取り違えないため。"""
     import freee_reconcile
 
     problems = []
@@ -542,6 +564,9 @@ def _verify_reconciled(token: str, company_id: int, plan: dict) -> list:
                 .get("deal") or {})
         if deal.get("due_amount") != 0:
             problems.append(f"取引{d['deal_id']}の残額が0になっていない（{deal.get('due_amount')}）")
+        elif require_payment and not any(_payment_matches(p, plan["txn"], d.get("amount"))
+                                         for p in deal.get("payments") or []):
+            problems.append(f"取引{d['deal_id']}の決済に明細{plan['txn']['id']}の口座・日付・金額のものが無い")
     return problems
 
 
@@ -608,15 +633,18 @@ def cmd_reconcile(args: argparse.Namespace) -> int:
                     # 409＝明細が既に別の取引で消込済み、または取引が既に決済済み。失敗にしない
                     if str(e).startswith("HTTP 409"):
                         # 409 でも明細を読み直し、処理済みと確認できたときだけ「既に済み」とする
+                        # 明細の状態だけでなく、予定した取引の残額が0になっているかも確かめる（別の取引に当たっていれば食い違い）
                         status = _txn_status(token, company_id, t["id"])
-                        if status == SETTLED_STATUS_CODE:
+                        found409 = _verify_reconciled(token, company_id, plan, require_payment=True)
+                        if status == SETTLED_STATUS_CODE and not found409:
                             excluded += 1
                             _append_reconcile_log(args.repo_root, company["instance"],
                                                   {**entry, "result": "excluded", "error": str(e)})
                         else:
                             _append_reconcile_log(args.repo_root, company["instance"],
                                                   {**entry, "result": "mismatch", "error": str(e), "status": status})
-                            problems.append(f"明細{t['id']}が409だが処理済みを確認できない（status={status}）")
+                            problems.append(f"明細{t['id']}が409だが予定した消込を確認できない（status={status}"
+                                            + (f"／{'／'.join(found409)}" if found409 else "") + "）")
                         continue
                     raise
                 found = _verify_reconciled(token, company_id, plan)
@@ -1107,7 +1135,7 @@ def cmd_auto_post(args: argparse.Namespace, kind: str) -> int:
                 result = fap.plan_create_deals(txns, deals, _fetch_rules(token, company_id), unsettled,
                                                frl_risky(args.repo_root), _fetch_names(token, company_id), today,
                                                days=args.days, limit=options["limit"],
-                                               payee_map=(company.get("auto_reconcile") or {}).get("payee_map") or {})
+                                               payee_map=_payee_map_option(company))  # 消込と同じく取引先IDを整数にそろえる
                 items, excluded = result["plans"], result["excluded"]
             elif kind == "transfer":
                 transfers = _fetch_paginated(token, company_id, f"/api/1/transfers?start_date={history_start}"
@@ -1139,7 +1167,7 @@ def cmd_auto_post(args: argparse.Namespace, kind: str) -> int:
                     if str(e).startswith("HTTP 409"):
                         # 409 でも明細を読み直し、処理済みと確認できたときだけ失敗にしない
                         st = _txn_status(token, company_id, t["id"])
-                        done_ok = st in (SETTLED_STATUS_CODE, IGNORED_STATUS_CODE)
+                        done_ok = st == (IGNORED_STATUS_CODE if kind == "ignore" else SETTLED_STATUS_CODE)
                         if kind == "transfer":
                             # 口座振替は出金側・入金側の両方が処理済みのときだけ「既に済み」
                             pst = _txn_status(token, company_id, plan["pair"]["id"])

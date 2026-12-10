@@ -1,6 +1,6 @@
 {
   "_comment": "開発元（上流）リポジトリからの取り込み管理。src=上流の相対パス、dst=このリポジトリの相対パス。last_synced_commitは /upstream-sync が更新する。上流のローカルパスは upstream/local.json（git管理外）に置く。",
-  "last_synced_commit": "f9bc37bb",
+  "last_synced_commit": "e745bc5b",
   "mappings": [
     {
       "src": "CLAUDE.md",

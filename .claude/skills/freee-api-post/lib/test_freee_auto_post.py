@@ -284,6 +284,13 @@ class TestCli(unittest.TestCase):
         self.assertEqual(rc, 1)
         self.assertEqual(log[0]["result"], "mismatch")
 
+    def test_reconcile_limit_null_does_not_stop_create_deals(self):
+        # 消込の設定（limit）が壊れていても、明細からの自動登録は payee_map だけ読んで動く
+        api = Api(HIST_TXNS + [txn(1, "2026-11-20", 1500)])
+        with tempfile.TemporaryDirectory() as d:
+            rc, log, _ = run("deal", d, api.txns, {**ON, "auto_reconcile": {"limit": None, "payee_map": {}}}, api)
+        self.assertEqual((rc, log[0]["result"]), (0, "done"))
+
     def test_execute_omitted_is_plan_only(self):
         api = Api(HIST_TXNS + [txn(1, "2026-11-20", 1500)])
         with tempfile.TemporaryDirectory() as d:
@@ -324,6 +331,18 @@ class TestCli(unittest.TestCase):
             rc, log, _ = run("ignore", d, api.txns, ON, api)
         self.assertEqual((rc, log[0]["result"]), (0, "done"))
         self.assertEqual(api.posted[0][0], "/api/1/wallet_txns/1/ignore")
+
+    def test_ignore_409_needs_ignored_status(self):
+        # 無視の409は「無視済み」のときだけ済み。登録済み（決済済み）なら食い違い
+        err = freee_api.FreeeApiError("HTTP 409: done")
+        api = Api([txn(1, "2026-11-20", 0)], post_error=err, status_on_error=2)
+        with tempfile.TemporaryDirectory() as d:
+            rc, log, _ = run("ignore", d, api.txns, ON, api)
+        self.assertEqual((rc, log[0]["result"]), (1, "mismatch"))
+        api = Api([txn(1, "2026-11-20", 0)], post_error=err, status_on_error=3)
+        with tempfile.TemporaryDirectory() as d:
+            rc, log, _ = run("ignore", d, api.txns, ON, api)
+        self.assertEqual((rc, log[0]["result"]), (0, "excluded"))
 
     def test_transfer_posts_from_expense_side(self):
         t = [txn(1, "2026-11-20", 50000, "振替", wid=11, walletable_type="bank_account"),

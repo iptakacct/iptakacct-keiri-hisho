@@ -33,9 +33,11 @@ def _write_companies(d, auto_reconcile, auto_post=None):
 class _Api:
     """GET は一覧・読み直しを返し、POST を記録する。post_error を入れると POST で例外。"""
 
-    def __init__(self, after_status=2, after_due=0, post_error=None):
+    def __init__(self, after_status=2, after_due=0, post_error=None, payments=None):
         self.posted = []
         self.after_status, self.after_due, self.post_error = after_status, after_due, post_error
+        # 既定は明細と同じ口座・日付の決済がある（＝この明細で消し込まれた）
+        self.payments = payments
 
     def __call__(self, token, company_id, method, path, body=None, company_query=True):
         if method == "POST":
@@ -54,7 +56,11 @@ class _Api:
         if path.startswith("/api/1/wallet_txns/"):
             return {"wallet_txn": {"id": 1, "status": self.after_status}}
         if path.startswith("/api/1/deals/"):
-            return {"deal": {"id": int(path.rsplit("/", 1)[1]), "due_amount": self.after_due}}
+            deal_id = int(path.rsplit("/", 1)[1])
+            due = next(d["due_amount"] for d in DEALS if d["id"] == deal_id)
+            payments = self.payments if self.payments is not None else [
+                {"from_walletable_id": TXN["walletable_id"], "date": TXN["date"], "amount": due}]
+            return {"deal": {"id": deal_id, "due_amount": self.after_due, "payments": payments}}
         raise AssertionError(path)
 
 
@@ -131,6 +137,30 @@ class TestCmdReconcile(unittest.TestCase):
             rc, log, _ = _run(d, {"enabled": True, "execute": True, "payee_map": MAP}, api)
         self.assertEqual(rc, 1)
         self.assertEqual(log[0]["result"], "mismatch")
+
+    def test_409_but_planned_deal_still_open_is_failure(self):
+        # 明細が別の取引で処理済みでも、予定した取引の残額が残っていれば食い違いとして知らせる
+        api = _Api(post_error=freee_api.FreeeApiError("HTTP 409: 既に消込済み"), after_due=33000)
+        with tempfile.TemporaryDirectory() as d:
+            rc, log, _ = _run(d, {"enabled": True, "execute": True, "payee_map": MAP}, api)
+        self.assertEqual(rc, 1)
+        self.assertEqual(log[0]["result"], "mismatch")
+
+    def test_409_but_deal_paid_by_other_txn_is_failure(self):
+        # 予定した取引の残額が0でも、この明細の口座・日付の決済が無ければ（別の入金で完済）食い違い
+        api = _Api(post_error=freee_api.FreeeApiError("HTTP 409: 既に消込済み"),
+                   payments=[{"from_walletable_id": 99, "date": "2026-09-01"}])
+        with tempfile.TemporaryDirectory() as d:
+            rc, log, _ = _run(d, {"enabled": True, "execute": True, "payee_map": MAP}, api)
+        self.assertEqual(rc, 1)
+        self.assertEqual(log[0]["result"], "mismatch")
+
+    def test_409_payment_with_missing_fields_is_failure(self):
+        # 決済の口座・日付・金額が欠けていれば一致とみなさない
+        api = _Api(post_error=freee_api.FreeeApiError("HTTP 409: 既に消込済み"), payments=[{}])
+        with tempfile.TemporaryDirectory() as d:
+            rc, log, _ = _run(d, {"enabled": True, "execute": True, "payee_map": MAP}, api)
+        self.assertEqual((rc, log[0]["result"]), (1, "mismatch"))
 
     def test_other_http_error_fails(self):
         api = _Api(post_error=freee_api.FreeeApiError("HTTP 400: 発生日は決済日以降に設定できません"))
