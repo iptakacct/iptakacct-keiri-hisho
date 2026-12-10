@@ -2,6 +2,37 @@
 
 取り込み履歴と、汎用化できずに見送った変更の記録。新しいものを上に。
 
+## 2026-12-10 upstream-sync（3c46b56b..f9bc37bb、対象パスの変更は約250コミット・241ファイル）
+
+rules → skills → hooks → テンプレート の順に区切って取り込み、区切りごとに leak-scan を通して commit した。
+
+**取り込み**
+- ルール：`automate-as-you-go.md` を新規（答えで進めた処理はその場で自動化）。`automation.md`（コネクタと長期トークン・最終行の印で判定・タスクを隠して起動・「最後まで終わったか」で追いかけ・Slackの4,000字分割と表）、`communication.md`（「（自動送信）」と書かない・依頼文にURLと手順・「OK」の一言・聞き済みか確かめる・クリップボードの一時ファイル）、`journal-entry-quality.md`（登録番号のある取引先は確認なしで作成・補助科目の新規作成）、`keiei-summary.md`、`mcp-connection.md`（MFの取得状態はAPIで読める・画面操作の手順書への案内）、`monthly-closing-checklist.md`（19 グループ間残高・20 請求書受領ツールの取り込み漏れ・21 取引先の二重登録）、`output-format.md`（Artifactの型・先方チャットを散らかさない・正常終了は短く・一時的な失敗は通知しない・材料の鮮度・freeeの方針をルール学習＋自動消込に更新）、`security.md`（外部AIに送ってよい範囲）
+- `freee-api-post`：自動消込（reconcile）・明細からの自動登録（create-deals／create-transfers／ignore-zero）・ルール学習（rule-candidates／rule-create／apply-rules）・証憑の自動添付・画面手順書。書き込み系はすべて既定無効（`execute: true`・`auto_attach: true` を明記した会社だけ）
+- `mf-api-post`（読み取り専用のまま）：401のときのトークン更新と再送・通信断の再試行（http_retry）・トークン更新の共通化（oauth_refresh）・メンテナンス時間帯の判定・`read` の複数パス・未実現仕訳の注意・画面手順書
+- `mf-monthly-check`：取引先の二重登録・滞留候補とinvoxの突き合わせ・役員との貸借の節・期首仕訳の除外・経路違いの二重計上の絞り込み。`freee-monthly-check`：役員との貸借の節
+- `invox-api`：二重取り込みの検出（invox_dup、通知は各インスタンス）・HTTP再試行とトークン更新の共通部品
+- `daily-log`・`new-instance`、`long-task-notify.py`（自動化の癖のリマインド）、`テンプレート/CLAUDE.md`
+
+**汎用版で上流と変えたもの（上流への還元候補）**
+- Codex・Copilotのレビューで直した：自動登録3種の `execute` 省略時は予定のみ／MFの最後の試行で401のとき再送されない／高リスク科目は既定一覧を常に適用し、設定が壊れていれば止める／freee-monitor.sh が途中の工程の失敗を終了コードに反映しない／口座振替の入金側を確かめない・409を一律「済み」扱い／名義が取引先に結びつかない消込を自動実行していた（候補止まりに）／消込候補の明細を自動登録で除外できていなかった／給与の締日が複数あるとき1日分で「済み」／自動登録の実績に複数行の取引を数えていた
+- 証憑の自動添付を既定無効に（上流は既定有効）
+
+**既知の制約（未対応。上流も同じ）**
+- 各 undo が既定でプレビューにならず、自動処理のログと照合しない
+- 口座振替の POST 前に入金側の状態を確かめない／POST 成功後の確認がタイムアウトすると作成IDを記録できない
+- 証憑の自動添付は日付・金額だけで照合し、GET→PUT の間の更新競合を防げない（既定無効なので、使う会社で dry-run を確かめてから）
+- 名義未解決の消込候補が他の明細の候補枠を使う／給与の確認は締日ごとの金額までは照合しない／401 後の再送はメンテナンス判定を通らない
+
+**見送り**
+- `automation-systems.md`・`meeting-notes-systems.md`（上流の運用基盤の説明）、settings.json の SessionStart（申し送り基盤）、weekly-template-review.sh の印だけの変更
+- freee_review・*-verify-done.sh など #要対応・✅ 基盤に依存するもの、mf-api-post の書き込み・自動登録・特定サービス専用モジュール、月次チェックの毎朝の自動実行（mf_monthly_auto／freee_monthly_run）、invox_dup の #要対応 連携
+- 固有語を3つ leak-scan の語リストに追加（メールのドメイン・ローカル部）
+
+**オーナー確認（保留）**
+- ルール候補の承認は「週1回Webhookで投稿 → ターミナルで番号を伝える → rule-create」でよいか
+- 月次チェックの毎朝の自動実行・仕訳の案をSlackで承認する仕組みを、汎用版にも基盤ごと作るか
+
 ## 2026-10-26 upstream-sync（317de9b..3c46b56b、約200コミット。対象パスの変更90ファイル）
 
 **取り込み**

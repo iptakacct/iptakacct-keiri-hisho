@@ -1,6 +1,6 @@
 {
   "_comment": "開発元（上流）リポジトリからの取り込み管理。src=上流の相対パス、dst=このリポジトリの相対パス。last_synced_commitは /upstream-sync が更新する。上流のローカルパスは upstream/local.json（git管理外）に置く。",
-  "last_synced_commit": "3c46b56b",
+  "last_synced_commit": "f9bc37bb",
   "mappings": [
     {
       "src": "CLAUDE.md",
@@ -125,12 +125,12 @@
     {
       "src": ".claude/skills/freee-api-post/",
       "dst": ".claude/skills/freee-api-post/",
-      "note": "companies.json→companies.example.json。setup-guideの個別事情は一般化。payroll-todo.json→payroll-todo.example.json。general_spool/run_lock依存はWebhook直接投稿・インラインロックに置換。leak-scanの誤検出回避で結果キーを除外の意味の別名excludedに改名（interest_withholding等）"
+      "note": "companies.json→companies.example.json。setup-guideの個別事情は一般化。payroll-todo.json→payroll-todo.example.json。general_spool/run_lock依存はWebhook直接投稿・インラインロックに置換。leak-scanの誤検出回避で結果キーを除外の意味の別名excludedに改名（interest_withholding等）。2026-12-10：自動消込（reconcile）・明細からの自動登録（create-deals/create-transfers/ignore-zero）・ルール学習（rule-candidates/rule-create/apply-rules）・証憑の自動添付を移植。書き込み系はすべて会社設定で既定無効、execute: true のときだけ書き込む。高リスク科目は journal-risk-rules.json が無ければ組み込みの既定一覧を使う"
     },
     {
       "src": ".claude/skills/invox-api/",
       "dst": ".claude/skills/invox-api/",
-      "note": "accounts.json→accounts.example.json。setup-guideは書き直し。yayoi_journalの部門→会社対応はaccounts.jsonのdepartment_to_companyから読む"
+      "note": "accounts.json→accounts.example.json。setup-guideは書き直し。yayoi_journalの部門→会社対応はaccounts.jsonのdepartment_to_companyから読む。2026-12-10：invox_dup（二重取り込みの検出、pending_items を返すだけで通知は各インスタンス）。HTTP再試行・トークン更新は mf-api-post/lib の共通部品を使う"
     },
     {
       "src": ".claude/scripts/weekly-template-review.sh",
@@ -150,7 +150,7 @@
     {
       "src": ".claude/skills/mf-api-post/",
       "dst": ".claude/skills/mf-api-post/",
-      "note": "読み取り専用で移植（mf_api/mf_cli/mf_lock/mf_paging/mf_read/mf_settle/find_python.sh・認可/ヘルスチェックのscripts・screen/の画面手順）。companies.json→companies.example.json。書き込み系・自動登録・夜間処理・bank-link・patterns/rules（会社別実データ）は未移植。mf_lockの置き場はtempdir"
+      "note": "読み取り専用で移植（mf_api/mf_cli/mf_lock/mf_paging/mf_read/mf_settle/find_python.sh・認可/ヘルスチェックのscripts・screen/の画面手順）。companies.json→companies.example.json。書き込み系・自動登録・夜間処理・bank-link・patterns/rules（会社別実データ）は未移植。mf_lockの置き場はtempdir。2026-12-10：http_retry・oauth_refresh（freee・invoxも共用）・メンテナンス時間帯の判定（mf-maintenance.example.json）を追加。依然読み取り専用"
     }
   ],
   "excluded": [
@@ -241,6 +241,38 @@
     {
       "src": ".claude/skills/（tax-deadlines・tax-onboarding・tax-planning・income-tax-prep・cashflow・consulting-kit・bpo-morning・smaregi-timecard）, .claude/tax-rules/",
       "reason": "2026-10-26時点で今回の範囲外。次回以降に個別検討"
+    },
+    {
+      "src": ".claude/rules/automation-systems.md, meeting-notes-systems.md",
+      "reason": "上流の運用基盤（#generalスプール・#要対応・スレッド返信・グループ共有SlackのBot・トークン週次レポート・会議メモ取り込み）の説明。汎用の教訓（Slackの4,000字分割・表の描画）だけ automation.md に移した"
+    },
+    {
+      "src": ".claude/settings.json の SessionStart（handoff-check.py）",
+      "reason": "会議メモ・#generalの申し送りファイル（未移植の基盤）前提"
+    },
+    {
+      "src": ".claude/scripts/weekly-template-review.sh の mac-ok コメント",
+      "reason": "上流のMac移行チェック用の印だけで動作に変化なし"
+    },
+    {
+      "src": ".claude/skills/freee-api-post/ の freee_review・freee-review.sh・freee-verify-done.sh・payroll-verify-done.sh、freee_monitor/payroll_check の #要対応・✅連携部分、freee-interest.sh のBot投稿・スプール化",
+      "reason": "上流専用の #要対応・✅（action_items・slack_done_watch・general_thread_reply）基盤に依存"
+    },
+    {
+      "src": ".claude/skills/mf-api-post/ の 2026-10-26以降の書き込み・自動登録モジュール（mf_review*・mf_*_settle・mf_split*・mf_loan_*・mf_officer_*・mf_withholding・mf_interest_*・mf_refund・mf_salary_payment・mf_expense_reimb・mf_sub_create・mf_rule_add・mf_transfer_exclude・mf_own_transfer*・mf_shokuchi_migrate と対応 scripts）、特定サービス・特定クライアント専用（mf_advance_receipt・mf_ai_houjin_settle・mf_ap_vendor・mf_factoring_fee・mf_univapay_deposit・mf_upsider_payment・mf_invox_ir・mf_invox_post）、loan-interest.json・mf-maintenance.json・work/mf-review-state.json",
+      "reason": "読み取り専用の方針（仕訳ガードの汎用版が先）・会社別の実データ"
+    },
+    {
+      "src": ".claude/skills/mf-monthly-check/ の mf_monthly_auto・mf_monthly_run・scripts/monthly-auto.sh、freee-monthly-check/lib/freee_monthly_run.py",
+      "reason": "上流の毎朝の自動実行基盤（スプール・run_lock・#要対応・tax-deadlines）に依存。手動の月次チェックは使える"
+    },
+    {
+      "src": ".claude/skills/invox-api/lib/invox_dup.py の sync_action_items・remember_dismissed",
+      "reason": "#要対応（action_items）連携"
+    },
+    {
+      "src": "テンプレート/work/導入の進み具合.md",
+      "reason": "consulting-kit専用（既存の除外と同じ）"
     }
   ]
 }
