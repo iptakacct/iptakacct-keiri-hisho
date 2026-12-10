@@ -23,6 +23,11 @@ description: 「月次チェックして」「〇〇社の月次チェック」�
 9. **繰越のずれ**（`check_carryover`）：前期末BSの`closing_balance`と当期首BSの`opening_balance`を科目ごとに突き合わせ、ずれていればA判定（下記「繰越のずれチェックの入力」）
 10. **損益の推移**（`check_profit_trend`）：レポートに「## 損益の推移」（直近3か月の売上高・営業利益）が毎回付く。当月が営業赤字ならA、前月黒字から半分以下に減った（かつ10万円以上減った）らBで、利益への影響が大きい科目を5つ添える（閾値は`config.profit_drop_ratio`・`profit_drop_floor`）。**A・Bが出たら、報告の前に原因（売上の補助科目別・費用の科目別の前月差、見積りのままの売上、計上漏れ）まで調べてから出す**。赤字や利益が大きく減ったところは、依頼されなくても月次チェックで見る
 
+11. **取引先の二重登録の疑い**（`check_similar_partners`）：取引先マスタに、登録番号が同じ・法人格と空白を除くと同じ名前・片方がもう片方を含む（4字以上）・名前がよく似ている・検索キー（読み）が同じ、の組があればB判定。**どちらかが対象月の仕訳で使われている組だけ**を出す（毎月同じ組が出続けないため）。両方に違う登録番号があれば別の事業者とみなす。入力の `trade_partners`（`read <会社> "/trade_partners"` の `trade_partners` から `name`・`code`・`available`・`invoice_registration_number`・`search_key` だけ取ったもの）があるときだけ行う。同じ相手なら片方に寄せる（過去の仕訳は付け替えない）、別の相手なら `config.partner_similar_known_safe`（`[取引先コード, 取引先コード]` の並び）に組を足す。登録番号があれば確認なしで取引先を作る運用の事後の安全網
+12. **役員との貸借**：役員貸付金・役員借入金の補助科目ごとに、当月の借方・貸方の合計と月末残高をレポートの末尾に並べる（動きも残高も無ければ出さない。開始仕訳・未実現の仕訳は数えない）。同じ形の登録を確認なしで通す運用にしている場合の、毎月の見張り
+
+**BS科目の滞留候補のinvox突き合わせ**：未払金の貸方だけに残っている候補は、入力の `invox_ir`（`{請求ID: {"state": paid/approved_past/future/unpaid/unknown, "plan_date": ...}}`。仕訳メモの `invox:IR…` をたどって請求書受領ツールから取る。使わない会社は渡さない）があれば、その補助科目の貸方の行がすべてIR付きで `paid`（完了・支払予定日が過去）なら「invox上は支払済み（計上日と支払日のずれの可能性）」として重要度をCに下げる。未払い・IR無し・読めなかったものがあれば従来どおりBのまま、確かめられなかった旨だけ添える。MFの消込済みかは補助科目の残高で確かめる（`annotate_stale_with_invox`）。
+
 **補助科目の付け忘れチェック**：`monthly-closing-checklist.md`項目8の注記（定例取引の照合と同じ走査で補助科目の付け忘れを拾う）を`check_missing_subaccount`関数として実装。照合キーは（科目名, 摘要を正規化したもの〈空白・数字を除去〉。摘要が無ければ取引先名）。対象月に補助科目なしで計上された行のうち、直近`subaccount_lookback_months`（デフォルト2ヶ月）の同じキーの行が1ヶ月以上あり、かつ全て補助科目付きだったものを重要度Bで検出する。過去に補助科目なしが混在するキー（運用が揺れているだけ）、摘要も取引先名も無い行、`is_realized: false`の仕訳は対象外。定例取引チェックと同じjournalsを使うので追加のデータ取得は不要。
 
 ## 使い方
@@ -45,6 +50,9 @@ description: 「月次チェックして」「〇〇社の月次チェック」�
 ## 既知の制約
 
 ### 重複取引チェックの誤検知
+
+- 期首残高の仕訳（`entered_by=JOURNAL_TYPE_OPENING`）は重複・定例チェックから除外し、同じ仕訳ID同士は組にしない（期首仕訳の自己重複の誤検知を避ける）。
+- 経路違いの二重計上は、両方に明細IDがあり互いに違うものは拾わず、1仕訳行は1組にだけ使う。月またぎは「手入力と取り込みで同じ請求書を別月に立てた」実例があるため既定では拾うが、同じ（科目・相手・金額）が読み込んだ仕訳の3か月以上に現れる定例請求は拾わない（`same_month_only=True`で同月のみに絞れる）。
 
 重複判定のキーに摘要を含めない設計（表記ゆれで本当の二重登録を見逃さないため）のため、無関係な取引がたまたま同じ日付・金額・科目になった場合に誤検知する。典型例は同一日に多数発生する定額の振込手数料。
 
@@ -73,6 +81,8 @@ description: 「月次チェックして」「〇〇社の月次チェック」�
   "trial_bs": [ "read（/reports/trial_balance_bs）の'rows'（対象月末時点）" ],
   "trial_bs_prior_closing": { "科目名": [0, 0, 0, "前期末のclosing_balance", 0] },
   "trial_bs_current_opening": { "科目名": ["当期首のopening_balance", 0, 0, 0, 0] },
+  "trade_partners": [ { "name": "株式会社サンプル商事", "code": "A1", "available": true, "invoice_registration_number": "T1234567890123", "search_key": "サンプル" } ],
+  "invox_ir": { "IR0001": { "state": "paid", "plan_date": "2026/06/29" } },
   "fetch_errors": { "journals": null, "trial_pl": null, "trial_bs": null },
   "config": {
     "duplicate_known_safe_pairs": [ ["支払手数料", "普通預金"] ],
@@ -80,7 +90,8 @@ description: 「月次チェックして」「〇〇社の月次チェック」�
     "stale_lookback_months": 3,
     "variance_exempt_accounts": [ "交際費" ],
     "profit_drop_ratio": 0.5,
-    "profit_drop_floor": 100000
+    "profit_drop_floor": 100000,
+    "partner_similar_known_safe": [ ["A1", "A2"] ]
   }
 }
 ```

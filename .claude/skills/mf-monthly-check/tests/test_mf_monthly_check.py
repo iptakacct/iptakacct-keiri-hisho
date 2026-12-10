@@ -1245,3 +1245,114 @@ class TestCheckProfitTrend(unittest.TestCase):
         s = mf_monthly_check.build_profit_trend_section(totals, "2026-09")
         self.assertIn("## 損益の推移", s)
         self.assertIn("| 2026-09 | 1,000,000円 | 2円 |", s)
+
+
+class TestFalsePositiveGuards(unittest.TestCase):
+    """期首仕訳の自己重複・別明細の経路違いの誤検知（期首仕訳の自己重複・別明細の経路違い）の再発防止。"""
+
+    def _line(self, jid, remark="x"):
+        return {"journal_id": jid, "transaction_date": "2026-09-01", "value": 100,
+                "debitor_account_name": "現金", "creditor_account_name": "資本金", "remark": remark}
+
+    def test_same_journal_lines_are_not_duplicates(self):
+        self.assertEqual(mf_monthly_check.check_duplicates([self._line("1"), self._line("1")]), [])
+        self.assertEqual(len(mf_monthly_check.check_duplicates([self._line("1"), self._line("2")])), 1)
+
+    def test_opening_journal_excluded_from_flatten(self):
+        br = {"debitor": {"account_name": "現金", "value": 1}, "creditor": {"account_name": "資本金", "value": 1}}
+        js = [{"id": "o", "entered_by": "JOURNAL_TYPE_OPENING", "transaction_date": "2026-09-01", "branches": [br, br]},
+              {"id": "n", "entered_by": "JOURNAL_TYPE_NORMAL", "transaction_date": "2026-09-01", "branches": [br]}]
+        self.assertEqual([l["journal_id"] for l in mf_monthly_check.flatten_journal_branches(js)], ["n"])
+
+    def _j(self, jid, date, by, tx, value=1000):
+        return {"id": jid, "number": jid, "transaction_date": date, "entered_by": by, "transaction_id": tx,
+                "branches": [{"debitor": {"account_name": "外注費", "value": value},
+                              "creditor": {"account_name": "未払金", "sub_account_name": "A",
+                                           "value": value, "tax_value": 0}}]}
+
+    def test_different_transaction_ids_not_reported(self):
+        js = [self._j("1", "2026-09-10", "JOURNAL_TYPE_NORMAL", "t1"),
+              self._j("2", "2026-09-12", "JOURNAL_TYPE_EXTERNAL", "t2")]
+        self.assertEqual(mf_monthly_check.check_cross_route_duplicate(js, "2026-09"), [])
+
+    def test_same_month_only_option(self):
+        js = [self._j("1", "2026-08-31", "JOURNAL_TYPE_NORMAL", None),
+              self._j("2", "2026-09-30", "JOURNAL_TYPE_IMPORT", None)]
+        self.assertEqual(len(mf_monthly_check.check_cross_route_duplicate(js, "2026-09")), 1)
+        self.assertEqual(mf_monthly_check.check_cross_route_duplicate(js, "2026-09", same_month_only=True), [])
+
+    def test_one_to_one_matching(self):
+        js = [self._j("1", "2026-09-01", "JOURNAL_TYPE_NORMAL", None),
+              self._j("2", "2026-09-02", "JOURNAL_TYPE_NORMAL", None),
+              self._j("3", "2026-09-03", "JOURNAL_TYPE_IMPORT", None)]
+        self.assertEqual(len(mf_monthly_check.check_cross_route_duplicate(js, "2026-09")), 1)
+
+    def test_recurring_monthly_charge_cross_month_ignored_but_oneoff_caught(self):
+        rec = [self._j("1", "2026-07-31", "JOURNAL_TYPE_NORMAL", None),
+               self._j("2", "2026-08-31", "JOURNAL_TYPE_NORMAL", None),
+               self._j("3", "2026-09-30", "JOURNAL_TYPE_IMPORT", None)]
+        self.assertEqual(mf_monthly_check.check_cross_route_duplicate(rec, "2026-09"), [])
+        one = [self._j("4", "2026-08-31", "JOURNAL_TYPE_NORMAL", None),
+               self._j("5", "2026-09-30", "JOURNAL_TYPE_IMPORT", None)]
+        self.assertEqual(len(mf_monthly_check.check_cross_route_duplicate(one, "2026-09")), 1)
+
+    def test_other_lines_of_used_journal_still_pair(self):
+        # 取り込みの1仕訳に別の相手の行が2つあり、それぞれ手入力と二重になっている
+        imp = self._j("9", "2026-09-30", "JOURNAL_TYPE_IMPORT", None)
+        other = dict(imp["branches"][0], creditor=dict(imp["branches"][0]["creditor"], sub_account_name="B"))
+        imp["branches"].append(other)
+        man_b = self._j("2", "2026-09-20", "JOURNAL_TYPE_NORMAL", None)
+        man_b["branches"][0]["creditor"]["sub_account_name"] = "B"
+        js = [self._j("1", "2026-09-20", "JOURNAL_TYPE_NORMAL", None), man_b, imp]
+        self.assertEqual(len(mf_monthly_check.check_cross_route_duplicate(js, "2026-09")), 2)
+
+    def test_opening_journal_excluded_from_cross_route(self):
+        op = self._j("0", "2026-09-01", "JOURNAL_TYPE_OPENING", None)
+        js = [op, self._j("1", "2026-09-05", "JOURNAL_TYPE_NORMAL", None)]
+        self.assertEqual(mf_monthly_check.check_cross_route_duplicate(js, "2026-09"), [])
+
+
+def test_cli_passes_carryover_inputs(tmp_path):
+    """CLIが前期末・当期首の残高を判定に渡しておらず、繰越のずれが一度も出ていなかった。"""
+    import json as _json
+    import mf_monthly_check_cli as cli
+    inp = {"target_month": "2026-09", "company_name": "テスト", "journals": [], "trial_pl_by_month": {},
+           "trial_bs": [], "trial_bs_prior_closing": {"未収入金": [0, 0, 0, 0, 0]},
+           "trial_bs_current_opening": {"未収入金": [5000000, 0, 0, 5000000, 0]}}
+    p = tmp_path / "in.json"
+    p.write_text(_json.dumps(inp, ensure_ascii=False), encoding="utf-8")
+    out = tmp_path / "out.md"
+    cli.main(["--input", str(p), "--output", str(out)])
+    assert "繰越のずれ" in out.read_text(encoding="utf-8")
+
+
+# --- 役員との貸借の節 ---------------------------
+
+def _oj(date, dr, dr_sub, cr, value, **kw):
+    j = {"transaction_date": date, "branches": [{
+        "debitor": {"account_name": dr, "sub_account_name": dr_sub, "value": value},
+        "creditor": {"account_name": cr, "sub_account_name": None, "value": value}}]}
+    j.update(kw)
+    return j
+
+
+def test_役員との貸借は補助科目ごとの当月の動きと月末残高を出す():
+    js = [_oj("2026-10-31", "役員借入金", "役員A", "普通預金", 300000),
+          _oj("2026-09-30", "役員借入金", "役員A", "普通預金", 280000),  # 前月は数えない
+          _oj("2026-10-01", "役員借入金", "役員A", "普通預金", 999, entered_by="JOURNAL_TYPE_OPENING")]
+    bs = {"役員借入金": [0, 0, 0, -1200000, 0], "普通預金": [0, 0, 0, 5000000, 0]}
+    s = mf_monthly_check.build_officer_loan_section(js, bs, "2026-10")
+    assert "| 役員借入金 | 役員A | 300,000円 | 0円 |" in s
+    assert "| 役員借入金 | -1,200,000円 |" in s
+    assert "普通預金" not in s
+
+
+def test_役員との貸借が無い会社では節を出さない():
+    js = [_oj("2026-10-31", "支払手数料", None, "普通預金", 880)]
+    assert mf_monthly_check.build_officer_loan_section(js, {"普通預金": [0, 0, 0, 1, 0]}, "2026-10") == ""
+
+
+def test_役員との貸借は動きが無くても残高があれば出す():
+    s = mf_monthly_check.build_officer_loan_section([], {"役員貸付金": [0, 0, 0, 500000, 0]}, "2026-10")
+    assert "（当月の動きなし）" in s
+    assert "| 役員貸付金 | 500,000円 |" in s

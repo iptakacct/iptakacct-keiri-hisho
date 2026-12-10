@@ -7,7 +7,7 @@ description: 「freeeの認証セットアップして」「〇〇社のfreee連
 
 freee会計のAPIを、会社ごとに発行したOAuthプライベートアプリ経由で自前スクリプトが直接呼び出す仕組み。claude.aiのfreee MCPコネクタ（`/mcp`で都度手動接続）と異なり、無人のスケジュール実行が可能。
 
-**現在のスコープ**：認証基盤（OAuth認可・トークン自動更新・疎通確認・90日失効防止のヘルスチェック）、`freee-monthly-check`からのデータ取得、未処理明細・未添付証憑・口座連携の無人監視、預金利息の源泉振替の自動起票、給与（freee人事労務）の確定リマインドと未対応検知。取引の自動仕訳登録（`POST /api/1/deals`）は下記の制約により行わない（書き込みは、確立済みの定型である預金利息の源泉振替伝票に限る）。
+**現在のスコープ**：認証基盤（OAuth認可・トークン自動更新・疎通確認・90日失効防止のヘルスチェック）、`freee-monthly-check`からのデータ取得、未処理明細・未添付証憑・口座連携の無人監視、預金利息の源泉振替の自動起票、給与（freee人事労務）の確定リマインドと未対応検知。確立パターンの明細の自動消込・自動登録（`create_deal`・`create_transfer`・0円の無視）と、過去データから学習した自動登録ルールの作成（承認制）。取引の直接作成（`POST /api/1/deals`）は下記の制約により行わない（書き込みは、明細に結びつく形か、確立済みの定型である預金利息の源泉振替伝票に限る）。
 
 ## 会社→インスタンス対応表
 
@@ -24,12 +24,16 @@ freee会計のAPIを、会社ごとに発行したOAuthプライベートアプ�
 - `companies.json`：会社ごとの設定（`companies.example.json`からコピー）。任意項目：
   - `ignored_company_ids`（配列）：対象社と同じfreeeアカウントに紐づいていて自分では削除できない事業所IDを列挙すると、疎通確認の「対象1社だけか」検証でその事業所を無視する
   - `auto_post`：`false`でこちらから仕訳を書き込む自動処理（預金利息の源泉振替）の対象外にする（監視・読み取りは続く）
-  - `monitor`：`{"enabled": false}`で監視対象外、`{"receipts": false}`でファイルボックスの未添付証憑のチェックだけ止める
+  - `monitor`：`{"enabled": false}`で監視対象外、`{"receipts": false}`でファイルボックスの未添付証憑のチェックだけ止める、`{"auto_attach": true}`で証憑の自動添付を有効にする（既定は無効）
+  - `auto_reconcile`：明細の自動消込（`{"enabled", "execute", "payee_map", "limit"}`。既定は無効。`execute: false` の間は予定をログに出すだけ）
+  - `auto_create_deal`／`auto_create_transfer`／`auto_ignore_zero`：確立パターンの明細の自動登録・口座振替・0円の無視（`{"enabled", "execute", "limit"}`。既定は無効。`execute: true` と明記したときだけ書き込み、省略・false の間は予定を出すだけ）
   - `notify_webhook_env`：監視・預金利息の通知先Webhookの`.env`キー名（無ければ`GENERAL_SLACK_WEBHOOK_URL`）
   - `payroll`：給与確定リマインド（`lib/payroll_check.py`）の設定
 - `lib/freee_api.py`：freee APIとのやりとり（トークン管理・API呼び出し。トークン更新は同じ認証情報を使う処理同士でロックし、HTTPは60秒で打ち切る）
 - `lib/freee_cli.py`：companies.json引き当て・ログ書き込み・CLIサブコマンド（`healthcheck`／`monitor`／`interest`ほか）
 - `lib/freee_monitor.py`・`lib/interest_withholding.py`：監視・預金利息の判定ロジック（純粋関数）
+- `lib/freee_reconcile.py`・`lib/freee_auto_post.py`・`lib/freee_rule_learning.py`：明細の自動消込・自動登録・自動登録ルールの学習の判定ロジック（純粋関数）。`lib/freee_receipts.py`：証憑の添付（PUTの本文づくり・読み直しの検証・画像の読み取り）
+- `screen/freee-screen-ops.md`：freee会計・人事労務の画面を claude-in-chrome で操作するときの注意。**画面操作の前に読む**
 - `lib/payroll_check.py`・`lib/payroll_todo.py`：給与（人事労務）の確定リマインドと未対応検知
 - `lib/find_python.sh`：`python3`/`python`のどちらが実行可能かを判定するヘルパー
 - `scripts/freee-authorize-start.sh`・`scripts/freee-authorize-finish.sh`：セットアップ（認可）用
@@ -42,7 +46,7 @@ freee会計のAPIを、会社ごとに発行したOAuthプライベートアプ�
 
 給与は人事労務APIで読み取り専用に扱う（金額を更新するAPIは無い）。OAuthアプリに人事労務の参照権限を付けておく（セットアップ時に`[会計]`だけでなく`[人事労務]`の参照も付与する）。実行前に`.env`の`GENERAL_SLACK_WEBHOOK_URL`等を確認し、スケジューラー登録の前に必ず`--dry-run`で手動実行して1回成功を確認する（`automation.md`）。
 
-- `lib/payroll_check.py`：給与明細を取得し、確定リマインド（`remind`、毎月20日ごろ）／事後チェック（`check`、25日ごろ）の本文を生成してWebhook投稿する。全員確定済みなら通知しない。`check`は会計側に給与仕訳が見当たらない場合も知らせる。会社ごとの設定は`companies.json`の`payroll`ブロック（`pay_month_offset`・`slack_webhook_env`・`fix_url`〈`{year}`/`{month}`を展開〉）。`python lib/payroll_check.py remind --dry-run --date YYYY-MM-DD`で手元確認
+- `lib/payroll_check.py`：給与明細を取得し、確定リマインド（`remind`、毎月20日ごろ）／事後チェック（`check`、25日ごろ）の本文を生成してWebhook投稿する。全員確定済みなら通知しない。`check`は会計側に給与仕訳が見当たらない場合も知らせる。給与仕訳の確認は、明細の締め日の日付の取引を、振替伝票・取引とも最後のページまで読んで探す。会社ごとの設定は`companies.json`の`payroll`ブロック（`pay_month_offset`・`slack_webhook_env`・`fix_url`〈`{year}`/`{month}`を展開〉）。`python lib/payroll_check.py remind --dry-run --date YYYY-MM-DD`で手元確認
 - `lib/payroll_todo.py`：「毎月人が入れないと誤ったまま確定してしまう項目」の未対応を、`payroll-todo.json`のルールで検知してWebhook投稿する。ルールの`type`は`zero_pay`（休業中で0のはず）／`require_payment`（成果報酬など特定の支給項目が必須）／`require_expense`（承認済み経費精算が給与に乗っているか）／`hourly_zero`（時給者の支給が未入力でないか）／`require_midnight`（月給者の深夜割増）／`must_absent`（明細が出てはいけない人）。締め日〜支払日の期間だけ動き、支払日3日前から未確定も言い、メンションを付ける。前回と同じ内容は翌日以降投稿しない（支払日3日前以内は毎日出す）。`python lib/payroll_todo.py --dry-run`で手元確認
 - 従業員ごとのルールの根拠は、各インスタンスの`context/company/`の給与マスタに人手向けに書き、食い違ったらマスタを正とする
 
@@ -50,7 +54,9 @@ freee会計のAPIを、会社ごとに発行したOAuthプライベートアプ�
 
 - 会社ごとの処理結果は各インスタンスの`<インスタンス>/work/freee-api-post.log`に、ラッパー側の起動・成否は`.claude/skills/freee-api-post/work/healthcheck-wrapper.log`に記録される
 
-## 重要な制約：freee APIには「明細の消込」を行う方法が無い
+## 重要な制約：freee APIには「明細の消込」を行う方法が無い（過去の記録。現在は解消）
+
+> ⚠️ **この制約は解消した。** 消込・明細からの登録など（`POST /api/1/wallet_txns/{id}/reconcile`・`create_deal`・`create_transfer`・`ignore`・`reset`、`POST /api/1/user_matchers/apply`）が公開された。以下は当時の記録。現在の方針は、後述「明細の自動消込」「明細の自動登録」「自動登録ルールの学習」を参照。
 
 未処理の銀行明細（`wallet_txn`、freee画面の「自動で経理」に出てくるもの）を自動仕訳・消込するタスクを検討した際に判明した、freee API自体の仕様上の制約。全会社に共通する。
 
@@ -125,6 +131,8 @@ POST /api/p/wallet_txns/{id}/deal_settlement_matching                 ← 消込
 - 「添付済みか」は`receipts`側に項目が無い。`GET /deals`の各取引の`receipts[].id`を集めて差分を取る
 - 添付：`PUT /api/1/deals/{id}`に、既存の`details`/`payments`（idを含む）＋`receipt_ids`（既存＋追加）を渡す（税区分・決済は維持されることを検証済み）
 - 連携外の支払手段（個人カード・現金・QR決済）の領収書は、取引自体が無いので添付先が無い。役員立替の取引登録が先
+- **コマンド**：`freee_cli.py attach-receipt <会社> <証憑ID> <取引ID> [--execute]`。既定は試し実行（送る本文を出すだけ）。PUT の定義にある項目だけを GET した値のまま送り（details は既存の id 付き、payments は送らない）、`receipt_ids` は既存＋今回。付けたあと読み直して、証憑が付いたこと・前の証憑が残ったこと・科目/税区分/金額/決済が変わっていないことを確かめる。「+更新」のある取引には付けない。記録は `<インスタンス>/work/freee-attach-log.jsonl`
+- **証憑の自動添付**：監視（freee-monitor）が、未添付の証憑の日付・金額と**同じ日付・同じ金額の取引がちょうど1件で、その取引に証憑がまだ無い**ときだけ自動で添付する（2枚が同じ取引に当たるときはどちらも付けない）。日付・金額が空の証憑（LINE から上げたもの等）は、`GET /api/1/receipts/{id}/download` で画像を落とし、`claude -p`（空の一時ディレクトリから、ツールなし・MCPなし、stream-json で画像を渡す）に日付・合計・店名を読ませる（`lib/freee_receipts.py`）。読めなければ何もしない（推測で埋めない）。読んだ結果は状態ファイルの `receipt_reads` に覚え、同じ証憑は読み直さない（claude -p が動かなかったものは次の回にやり直す。1回10枚まで `--read-limit`）。取引は証憑より長く遡って取る（`--deal-days`、既定365日）。既定は無効で、使う会社だけ `companies.json` の `monitor.auto_attach: true` にする（`auto_post: false` の会社では付けない。有効にする前に `--dry-run` で予定を確かめる）
 
 ### ⑤ 自動登録ルール（user_matchers）の作成・更新手順
 
@@ -134,6 +142,46 @@ POST /api/p/wallet_txns/{id}/deal_settlement_matching                 ← 消込
 - `qualified_invoice_setting`：`qualified`／`non_qualified`／`depends_on_partner`（後者は`partner_name`必須）。対象外取引は`non_qualified`
 - 作成後は一覧を再取得して確認し、インスタンスの`accounting-rules.md`にルールID付きで記録する
 - 公式スキーマは`https://raw.githubusercontent.com/freee/freee-api-schema/master/v2020_06_15/open-api-3/api-schema.json`（約2MB）をcurlで落として`paths["/api/1/user_matchers"]`を読む
+
+## 明細の自動消込
+
+未処理の明細を、既にある未決済の取引へ `POST /api/1/wallet_txns/{id}/reconcile` で消し込む。判定 `lib/freee_reconcile.py`。
+
+- **動き方**：`freee-monitor.sh`（平日朝）が、監視の前に `freee_cli.py reconcile` を呼ぶ。Slackへは報告しない（失敗だけ通知）。結果は `<インスタンス>/work/freee-reconcile-log.jsonl`
+- **対象**：`companies.json` の `auto_reconcile.enabled: true` の会社。`auto_post: false` の会社は動かない
+- **`execute: false` の間は書き込まず、当てる予定だけをログに `planned` で残す**。数日見て、当たり方が正しければ `true` にする
+- **当てる条件**：①金額が合う未決済が会社全体で1件（振込名義から別の取引先と分かっていれば当てない。振込名義が取引先に結びついていないときは実行せず、ログに `candidate` として残すだけ）②振込名義の取引先の、金額が合う未決済のうち一番古いもの ③振込名義の取引先の未決済を古い順に足してぴったり。差額があるものは当てない
+- **振込名義→取引先**：freeeの取引先に読み仮名が無いので、過去の消込の実績（同じ日・同じ口座の決済）から毎回作る。作れないものは `auto_reconcile.payee_map`（`{"振込名義のカナ": 取引先ID}`）に足す
+- **手で確かめる**：`python lib/freee_cli.py --companies-json companies.json --repo-root <リポジトリ> reconcile --dry-run`
+- **取り消す**：`reconcile-undo <会社名> <明細ID>`（未消込に戻る。取引の決済も外れる）
+
+## 明細の自動登録
+
+`freee-monitor.sh` が、自動消込のあと・監視の前に次の3つを順に動かす。判定 `lib/freee_auto_post.py`、コマンドは `freee_cli.py` の `create-deals`／`create-transfers`／`ignore-zero`。**既定は dry-run（予定を出すだけ）、`--execute` で書く**。Slackへは報告しない（失敗だけ通知。通信断・429・5xx は一時的な失敗として通知しない）。登録後は明細を読み直して status を確かめ、食い違えば失敗にする。ログは `<インスタンス>/work/freee-create-deal-log.jsonl`・`freee-transfer-log.jsonl`・`freee-ignore-log.jsonl`（取引ID・明細ID・科目・根拠件数）
+
+| コマンド | 何をするか | 設定（companies.json） |
+|---|---|---|
+| `create-deals` | 確立パターンの未処理明細を `POST /api/1/wallet_txns/{id}/create_deal`（`company_query=False`）で取引として登録 | `auto_create_deal`（`enabled`・`execute`・`limit`＝既定20） |
+| `create-transfers` | 自社の2口座で、出金の明細と入金の明細が同額・日付±2日で互いにただ1組、かつ過去にその口座の組（出金側→入金側）の口座振替の実績があるものを `create_transfer` で登録 | `auto_create_transfer`（`limit` 既定10） |
+| `ignore-zero` | 0円の未処理明細を `ignore` で無視 | `auto_ignore_zero` |
+
+- **`auto_post: false` の会社は設定があっても動かない**
+- **create-deals の確立パターン**（迷えば登録しない）：同じ口座・入出金の向き・摘要（数字等を除いた形。`rule-candidates` と同じ正規化）で、過去の「明細→取引」（1行・決済1件のもの）が3件以上、科目・税区分が全て同じ、最後の実績が180日以内、金額が過去最大の2倍以内、その摘要グループの最新の処理が取引の登録（無視・振替・消込に変わっていない）。取引先・品目・部門は過去が全て同じ値のときだけ入れる
+- **対象外**：仕訳ガード（`.claude/hooks/journal-risk-rules.json`があれば、そのA・B段階の科目）、科目名に役員・固定資産・前払・借入・仮払・仮受・預託・敷金・法人税・租税公課・交際・給与・賞与・資本金などを含むもの、`act=1` の自動登録ルールが当たる明細（`apply-rules` に任せる）、消込できる明細（同額の未決済の取引がある）
+- **手で確かめる**：`python lib/freee_cli.py --companies-json companies.json --repo-root <リポジトリ> create-deals <会社名>`（`create-transfers`・`ignore-zero` も同じ）
+- **取り消す**：`create-deals-undo <会社名> <取引ID>`（`DELETE /api/1/deals/{id}`。明細が未処理に戻らなければ `reset` も呼ぶ）、`create-transfers-undo <会社名> <振替ID>`（`DELETE /api/1/transfers/{id}`。明細が戻らなければ `reconcile-undo`）、0円の無視は `reconcile-undo`（`reset`）。自動登録のログにある取引だけ消す（手入力の取引は消さない）
+- **create-transfers は出金側の明細だけを `create_transfer` に渡す**。入金側の明細がそれで一緒に済むかは初回の本番で確かめる（ログの `pair_status`。1のまま残っていれば、入金側は画面で消込する）。初回の実行結果を見るまでは件数を絞る（`limit`）
+
+## 自動登録ルールの学習
+
+ルールを1件ずつ手で作るのをやめ、過去の「明細→取引」から候補を作り、オーナーの承認で作る。判定 `lib/freee_rule_learning.py`。
+
+- **候補を出す（読み取りのみ）**：`python lib/freee_cli.py --companies-json companies.json --repo-root <リポジトリ> rule-candidates <会社名> [--dry-run]`。番号付きの表を出し、`<インスタンス>/work/freee-rule-candidates-<日付>.json` に保存する
+- **作る（承認のあと）**：`rule-create <会社名> <候補ファイル> --all | --only 1,2 | --except 3 [--execute]`。`--execute` なしは内容の表示だけ。作る直前に一覧を取り直し、既にあるもの・取引先が freee に無いものは作らない。作ったら一覧で照合し、`context/company/accounting-rules.md` の「freee 自動登録ルール（過去データから学習して作成）」表に追記する。続けて `apply-rules <会社名> --execute` で未処理の明細に当てる
+- **候補になる条件**：同じ摘要（数字を除いた形）×入出金×口座で、最後に処理が変わったあと2件以上、科目・税区分・取引先・品目・部門が同じで、取引が1行。外すもの：仕訳ガードの A・B段階の科目、最大額10万円以上で金額が毎回違うもの、一致条件が他の明細も拾うもの、既にルールがあるもの、推測ルール（`act=0`）と実績が違うもの（一覧の末尾に件数だけ）。推測ルールと実績が同じなら「推測→登録」の候補になる
+- **毎週**：月曜の `freee-monitor.sh` が `rule-candidates --weekly --no-mark` で新しい候補だけを会社ごとに Slack へ投稿し、投稿できたら `rule-candidates-mark` で「出した」と覚える（`FORCE_WEEKLY=1` で曜日を問わず）。返事をもらったらターミナルで `rule-create`。「除く」と言われた候補は二度と出さず、返事の無い候補は4週後に一度だけ出し直す（状態は `work/freee-monitor-state.json` の `rule_candidates`）
+- **作るのは取引の登録（`act=1`）だけ**。振替・無視のルールは未対応（「取引が特定できない（振替など）」「無視」に数える）。`priority` は既存に合わせて 0
+- `auto_post: false` の会社は候補も作らない
 
 ## 預金利息の源泉振替（freee全社共通）
 
@@ -163,7 +211,9 @@ POST /api/p/wallet_txns/{id}/deal_settlement_matching                 ← 消込
 - Slack投稿は**起票したもの・要確認があるときだけ**（無ければ投稿しない）
 - 実装：`lib/interest_withholding.py`（純粋関数、`lib/test_interest_withholding.py`）、`lib/freee_cli.py`の`interest`サブコマンド、`scripts/freee-interest.sh`
 
-**自動登録ルールの注意**：ルールは**同期時にしか適用されない**（既に取り込み済みの未処理明細には遡って効かない。`wallet_txn`の`rule_matched`が`false`のまま）。ルールを変えた月の明細は、freee画面で1回だけ登録する。**公式APIに「明細から取引を登録する」口は無い**（公式スキーマを走査して確認：`/api/1/wallet_txns`は GET／POST〈手動明細の作成〉／DELETE のみ、`user_matchers`にも「既存明細へ適用」は無い）。また`act=5`（取引テンプレートを推測する）はAPIの`act` enumに無いため、`act=1`に変えると**APIでは元に戻せない**（戻すならfreee画面でルールを作り直す）。
+**自動登録ルールの注意**：ルールは**同期時にしか適用されない**（既に取り込み済みの未処理明細には遡って効かない。`wallet_txn`の`rule_matched`が`false`のまま）。**ルールを作った・直した直後は、`python lib/freee_cli.py --companies-json companies.json --repo-root <リポジトリ> apply-rules <会社名>` で既存の未処理明細へまとめて当て直せる**（`POST /api/1/user_matchers/apply`。`--execute` を付けたときだけ適用、無ければ対象件数を出すだけ）。適用は非同期なので、コマンドは明細を読み直して「処理済みに変わった件数・未処理のままの件数」を出す。当たるルールが無い明細は黙って飛ばされるので、未処理のままの件数が想定と違えば画面で確かめる。`auto_post: false` の会社では動かない。
+**明細から取引を1件登録する**ときは `POST /api/1/wallet_txns/{id}/create_deal`（本文に company_id・deal_lines〈amount は税込・正の数で借方、account_item_id、tax_code〉）。明細と結びついて消込済みになる。⚠️ **この系統の新しいAPI（create_deal・user_matchers/apply 等）は、company_id をクエリに付けると400で弾く**ので `api_call(..., company_query=False)` で呼ぶ。以下はこのAPIが公開される前の記録（画面で1回だけ登録していた）。
+ルールを変えた月の明細は、freee画面で1回だけ登録する。**当時の公式APIに「明細から取引を登録する」口は無かった**（公式スキーマを走査して確認：`/api/1/wallet_txns`は GET／POST〈手動明細の作成〉／DELETE のみ、`user_matchers`にも「既存明細へ適用」は無い）。また`act=5`（取引テンプレートを推測する）はAPIの`act` enumに無いため、`act=1`に変えると**APIでは元に戻せない**（戻すならfreee画面でルールを作り直す）。
 
 **対象にする会社は`companies.json`の`auto_post`で決める**。`auto_post: false`の会社にはこちらから仕訳を書き込まない（監視・読み取りは対象のまま）。会計を他の担当者が見ている会社などに使う。今後、書き込みを伴う自動化を新しく作るときも、この`auto_post`を見てから書くこと。
 
@@ -191,13 +241,13 @@ freeeのデータを使って「本当に計上漏れか」「本当に未計上
 
 ## 監視（フェーズ3）：未処理明細・未添付証憑・口座連携の無人チェック
 
-「登録」はしない読み取り専用の監視。`scripts/freee-monitor.sh`（スケジューラーで平日朝に実行）が`freee_cli.py monitor`を呼び、`companies.json`の全社について以下を検知し、**報告すべきものがある会社だけ**Slackに投稿する（無ければ投稿しない）。
+「登録」はしない監視（書き込むのは確実な候補の証憑の添付だけ）。`scripts/freee-monitor.sh`（スケジューラーで平日朝に実行）が`freee_cli.py monitor`を呼び、`companies.json`の全社について以下を検知し、**報告すべきものがある会社だけ**Slackに投稿する（無ければ投稿しない）。
 
 | 検知 | 内容 | データ |
 |---|---|---|
 | 未処理明細の滞留 | `status=1`（消込待ち）で明細日付から`--min-days`（既定3日）以上経過。新規分を列挙し、残件数・最古日付を添える | `GET /api/1/wallet_txns`（直近`--days`＝既定90日） |
-| 初めて見る摘要パターン | 摘要を正規化（空白・数字除去）し、状態ファイルの`known_patterns`に無いもの。`accounting-rules.md`への確立パターン追記候補 | 同上 |
-| ファイルボックスの未添付証憑 | どの取引の`receipts[]`にも無い証憑（削除・無視済みは除く）。登録元の内訳（API一括登録／スマホ撮影）付き。メタデータ（金額・日付）があるものは、証憑なし取引と金額一致・日付±3日で**添付候補**を出す（添付自体は行わない。添付は上記④の手順で対話中に） | `GET /api/1/receipts`＋`GET /api/1/deals` |
+| ~~初めて見る摘要パターン~~ | 毎週のルール候補（上記「自動登録ルールの学習」）に置き換えて通知をやめた | ー |
+| ファイルボックスの未添付証憑 | どの取引の`receipts[]`にも無い証憑（削除・無視済みは除く）。登録元の内訳（API一括登録／スマホ撮影）付き。メタデータ（金額・日付）があるものは、証憑なし取引と金額一致・日付±3日で**添付候補**を出す。**確実なものは自動で添付する**（上記④「証憑の自動添付」） | `GET /api/1/receipts`＋`GET /api/1/deals` |
 | 口座連携の異常（要確認） | `walletables`に`sync_status`があり`synced`でないもの（実際のAPI応答にはこの項目が無い）に加え、**API連携口座（`bank_id`あり）で取得期間内に明細があるのに最新明細日が`--stall-days`（既定30日）より古いもの**（動いていた口座が止まった＝連携切れ・同期停止の代替指標。取得期間内に明細が無い口座は未使用と区別できないので報告しない）。同期ボタンは秘書が押さない。報告を受けたらオーナーがfreee画面で同期する | `GET /api/1/walletables`＋`wallet_txns` |
 
 - **会社ごとに監視を止められる**：`companies.json`の任意項目`monitor`。`{"enabled": false}`でその会社を監視対象外にする（経理作業を担当していない会社など）。`{"receipts": false}`でファイルボックスの未添付証憑のチェックだけ止める（LINE撮影分でメタデータが無く機械照合できず、通知しても意味がない会社など）。項目が無ければ全て有効
@@ -211,5 +261,6 @@ freeeのデータを使って「本当に計上漏れか」「本当に未計上
 
 ## 今後の課題
 
-- `user_matchers`（自動登録ルール）のAPI経由での作成機能：`act=1`等、API対応可能なアクションに限り、CLIから安全にルール作成できる仕組みはまだ実装していない（手順は上記⑤）。確立パターンが複数社で増えてきたら着手する
+- 自動登録ルールの振替（`act=3`）・無視（`act=4`）の作成は未対応（取引の登録 `act=1` のみ）
 - 監視の会社別チャンネルへの振り分けは`notify_webhook_env`で可能。会社別のIncoming Webhookを用意した時点で`companies.json`に設定する
+- 要確認の未処理明細に、過去の仕訳に基づく「仕訳の案」を付けて Slack で承認・登録する仕組みは、この版に含めていない（承認はターミナルで1件ずつ `create_deal`、または確立パターンを `rule-candidates` で自動登録ルール化する）

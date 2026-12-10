@@ -6,6 +6,7 @@ import unittest
 from datetime import datetime, timedelta, timezone
 
 import invox_api
+import http_retry  # noqa: E402  （invox_api が置き場をパスに足す）
 from invox_api import (
     load_credentials,
     save_credentials_atomic,
@@ -13,6 +14,8 @@ from invox_api import (
     build_authorize_url,
     basic_auth_header,
 )
+
+http_retry.WAITS = (0, 0, 0)  # テストでは再試行の間に待たない
 
 
 class TestCredentialsFile(unittest.TestCase):

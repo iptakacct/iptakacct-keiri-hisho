@@ -975,3 +975,52 @@ class TestMergeWithManualSection(unittest.TestCase):
         self.assertIn("3回目の本文", second_merge)
         self.assertNotIn("1回目の本文", second_merge)
         self.assertNotIn("2回目の本文", second_merge)
+
+
+class TestOfficerLoanSection(unittest.TestCase):
+    """役員との貸借の節。"""
+
+    def test_取引先ごとの当月の動きと月末残高を出す(self):
+        ytd = [{"account_item_id": 7, "account_item_name": "役員借入金", "closing_balance": 1200000, "partners": []},
+               {"account_item_id": 8, "account_item_name": "普通預金", "closing_balance": 5000000, "partners": []}]
+        month = [{"account_item_id": 7, "account_item_name": "役員借入金", "debit_amount": 300000,
+                  "credit_amount": 0, "partners": [{"id": 1, "name": "役員 A", "debit_amount": 300000,
+                                                    "credit_amount": 0}]}]
+        s = monthly_check.build_officer_loan_section(ytd, month)
+        self.assertIn("| 役員借入金 | 役員 A | 300,000円 | 0円 |", s)
+        self.assertIn("| 役員借入金 | 1,200,000円 |", s)
+        self.assertNotIn("普通預金", s)
+
+    def test_取引先の内訳に入らない分は差額として出す(self):
+        month = [{"account_item_id": 7, "account_item_name": "役員貸付金", "debit_amount": 500000,
+                  "credit_amount": 0, "partners": [{"id": 1, "name": "役員 A", "debit_amount": 300000,
+                                                    "credit_amount": 0}]}]
+        s = monthly_check.build_officer_loan_section([], month)
+        self.assertIn("| 役員貸付金 | 役員 A | 300,000円 | 0円 |", s)
+        self.assertIn("| 役員貸付金 | 取引先の内訳にない分 | 200,000円 | 0円 |", s)
+
+    def test_役員との貸借が無ければ節を出さない(self):
+        rows = [{"account_item_id": 8, "account_item_name": "普通預金", "closing_balance": 1, "partners": []}]
+        self.assertEqual(monthly_check.build_officer_loan_section(rows, rows), "")
+
+    def test_run_monthly_checkで節が出て当月分のBSを取りに行く(self):
+        bs_paths = []
+
+        def fake_api_call(token, company_id, method, path, json_body=None):
+            if path.startswith("/api/1/deals"):
+                return {"deals": []}
+            if path.startswith("/api/1/reports/trial_pl"):
+                return {"trial_pl": {"balances": []}}
+            if path.startswith(f"/api/1/companies/{company_id}"):
+                return {"company": {"fiscal_years": [{"start_date": "2026-06-01", "end_date": "2027-05-31"}]}}
+            if path.startswith("/api/1/reports/trial_bs"):
+                bs_paths.append(path)
+                return {"trial_bs": {"balances": [
+                    {"account_item_id": 7, "account_item_name": "役員貸付金", "closing_balance": 500000,
+                     "debit_amount": 0, "credit_amount": 0, "partners": []}]}}
+            return {}
+
+        report = monthly_check.run_monthly_check(fake_api_call, "TOKEN", 999, "テスト会社", "2026-07")
+        self.assertIn("## 役員との貸借", report)
+        self.assertIn("| 役員貸付金 | 500,000円 |", report)
+        self.assertTrue(any("start_date=2026-07-01" in p for p in bs_paths))

@@ -3,6 +3,7 @@
 """
 from __future__ import annotations
 
+import itertools
 import re
 import unicodedata
 from typing import Any, Dict, List, Optional, Sequence
@@ -83,6 +84,10 @@ def _signed_lines(journals, account_id, sub_account_id, account_name):
     kind = _kind(account_name)
     out = []
     for j in journals or []:
+        # 未実現の仕訳（is_realized: false。クラウド請求書の入金の「印」）は帳簿に入らないので数えない。
+        # 数えると、印の仕訳が計上と対になって消え、まだ消していない計上が「未消込なし」になる
+        if j.get("is_realized") is False:
+            continue
         if j.get("entered_by") == OPENING:
             out.extend(_opening_lines(j, account_id, sub_account_id, kind))
             continue
@@ -100,8 +105,13 @@ def _signed_lines(journals, account_id, sub_account_id, account_name):
     return out
 
 
-def open_items(journals, account_id, sub_account_id, account_name, *, since: str) -> List[Dict[str, Any]]:
-    """未消込の計上：同額の計上と消込を日付の古い順に1対1で対にし、残った計上（since 以降）。"""
+def open_items(journals, account_id, sub_account_id, account_name, *, since: str,
+               combos: bool = False) -> List[Dict[str, Any]]:
+    """未消込の計上：同額の計上と消込を日付の古い順に1対1で対にし、残った計上（since 以降）。
+
+    combos=True（companies.json の "settlement_combo"）：同額の計上が無い消込は、残っている計上の
+    組み合わせ（COMBO_MAX 件まで）で合計がちょうど合う当て方が1通りだけなら、その計上をまとめて消す
+    （まとめ払いの消込を1行で登録したもの）。当て方が複数・無いときは今までどおり何も消さない。"""
     pending: List[Dict[str, Any]] = []
     for date, number, value, increases in _signed_lines(journals, account_id, sub_account_id, account_name):
         if increases:
@@ -111,6 +121,12 @@ def open_items(journals, account_id, sub_account_id, account_name, *, since: str
             if item["value"] == value:
                 del pending[i]
                 break
+        else:
+            if combos:
+                sets = [c for c in candidate_sets(pending, value) if len(c) != 1]  # INCOMPLETE（空）も残して数える
+                if len(sets) == 1 and sets[0]:
+                    gone = {id(x) for x in sets[0]}
+                    pending = [x for x in pending if id(x) not in gone]
     return [i for i in pending if i["date"] >= since]
 
 
@@ -123,3 +139,29 @@ def balance(journals, account_id, sub_account_id, account_name) -> int:
 def matching(items: Sequence[Dict[str, Any]], value: int) -> List[Dict[str, Any]]:
     """未消込のうち、金額が明細とぴったり同じもの。"""
     return [i for i in items or [] if int(i.get("value") or 0) == int(value)]
+
+
+# まとめ払いを探す範囲。COMBO_MAX 件までの組み合わせ。入金より小さい未消込が COMBO_HEAD 件を
+# 超えるときは数えきれないので、当て方の一覧に INCOMPLETE を足して「1通り」にならないようにする
+COMBO_MAX = 4
+COMBO_HEAD = 40
+INCOMPLETE: List[Dict[str, Any]] = []
+
+
+def candidate_sets(items: Sequence[Dict[str, Any]], value: int) -> List[List[Dict[str, Any]]]:
+    """金額 value に当てられる未消込の組（1件の同額、または COMBO_MAX 件までの組み合わせ）をすべて返す。
+
+    無人の消込は「当て方がちょうど1通り」のときだけ通すので、最初に見つかった1つではなく全部を数える
+    （同額の請求書が2枚ある・組み合わせが複数ある、を取りこぼさない）。"""
+    value = int(value)
+    if value <= 0:
+        return []
+    out: List[List[Dict[str, Any]]] = [[i] for i in items or [] if int(i.get("value") or 0) == value]
+    head = [i for i in items or [] if 0 < int(i.get("value") or 0) < value]
+    if len(head) > COMBO_HEAD:
+        return out + [INCOMPLETE]
+    for n in range(2, COMBO_MAX + 1):
+        for c in itertools.combinations(head, n):
+            if sum(int(x.get("value") or 0) for x in c) == value:
+                out.append(list(c))
+    return out

@@ -33,6 +33,10 @@ def flatten_journal_branches(journals):
     科目名が確定しないため対象から除外する。"""
     lines = []
     for journal in journals:
+        # 期首残高の仕訳（entered_by=JOURNAL_TYPE_OPENING）は1仕訳に数百行が入り、
+        # 同額・同科目の行が多数あるため重複・定例チェックの対象にしない（ある会社で期首仕訳の自己重複24件を誤検知した）
+        if journal.get("entered_by") == "JOURNAL_TYPE_OPENING":
+            continue
         branches = journal.get("branches", []) or []
         # 同一仕訳内の「暗黙的に共有される科目」＝最初の非nullな借方・貸方
         fallback_debitor = next(
@@ -114,12 +118,13 @@ def check_duplicates(lines, known_safe_pairs=frozenset()):
 
         loners = []
         for remark_group in by_remark.values():
-            if len(remark_group) >= 2:
+            # 同じ仕訳IDだけのグループ（1仕訳内の同額の複数行）は自分自身との組なので重複としない
+            if len({l["journal_id"] for l in remark_group}) >= 2:
                 findings.append(make_finding(remark_group, "A"))
             else:
                 loners.append(remark_group[0])
 
-        if len(loners) >= 2:
+        if len({l["journal_id"] for l in loners}) >= 2:
             findings.append(make_finding(loners, "C"))
 
     # valueがNoneの行が混ざってもソートで落ちないようにする（TypeErrorになると
@@ -318,6 +323,49 @@ def check_profit_trend(totals_by_month, pl_leaves_by_month, target_month,
     }]
 
 
+OFFICER_LOAN_ACCOUNTS = ("役員貸付金", "役員借入金", "役員短期借入金", "役員長期借入金")
+
+
+def build_officer_loan_section(journals, bs_leaves, target_month,
+                               account_patterns=OFFICER_LOAN_ACCOUNTS):
+    """「役員との貸借」の節。
+
+    役員との貸借は残高の動きを毎月ここで見る。補助科目（役員）ごとに当月の借方・貸方の合計と、
+    科目ごとの月末残高（期首からの試算表BSの closing）を並べる。動きも残高も無ければ出さない。
+    開始仕訳・未実現の仕訳は当月の動きに数えない。"""
+    def hit(name):
+        return any(p in (name or "") for p in account_patterns)
+
+    moves = {}
+    for j in journals or []:
+        if j.get("entered_by") == "JOURNAL_TYPE_OPENING" or j.get("is_realized") is False:
+            continue
+        if str(j.get("transaction_date") or "")[:7] != target_month:
+            continue
+        for b in j.get("branches") or []:
+            for side, key in (("debit", "debitor"), ("credit", "creditor")):
+                p = b.get(key) or {}
+                if not hit(p.get("account_name")):
+                    continue
+                k = (p["account_name"], p.get("sub_account_name") or "補助科目なし")
+                m = moves.setdefault(k, {"debit": 0, "credit": 0})
+                m[side] += int(p.get("value") or 0)
+    balances = {n: v[3] for n, v in (bs_leaves or {}).items() if hit(n) and v and v[3]}
+    if not moves and not balances:
+        return ""
+    lines = ["## 役員との貸借", "",
+             "同じ形の登録は確認なしで通しているので、残高の動きをここで毎月確かめてください。", "",
+             "| 科目 | 補助科目 | 当月 借方 | 当月 貸方 |", "|---|---|---|---|"]
+    for (acc, sub), m in sorted(moves.items()):
+        lines.append(f"| {acc} | {sub} | {m['debit']:,}円 | {m['credit']:,}円 |")
+    if not moves:
+        lines.append("| （当月の動きなし） | | | |")
+    lines += ["", "| 科目 | 月末残高 |", "|---|---|"]
+    for acc in sorted(set(balances) | {a for a, _ in moves}):
+        lines.append(f"| {acc} | {balances.get(acc, 0):,}円 |")
+    return "\n".join(lines)
+
+
 def build_profit_trend_section(totals_by_month, target_month, months=3):
     """「損益の推移」の節（毎回出す）。直近 months か月の売上と営業利益を並べる。"""
     ms = sorted(m for m in totals_by_month if m <= target_month)[-months:]
@@ -499,6 +547,59 @@ def check_stale_subaccounts(journals, target_month, target_account_names=TARGET_
     return findings
 
 
+_INVOX_IR_RE = re.compile(r"invox:(IR\d+)")
+
+
+def annotate_stale_with_invox(findings, journals, target_month, invox_ir, lookback_months=3):
+    """滞留候補（check_stale_subaccounts）のうち未払金の貸方側だけに残っているものを、仕訳メモの invox 請求ID（IR）で
+    invox の支払状況と突き合わせる（仕訳メモ欄の invox 申請IDをたどる）。
+
+    invox_ir：{IR: {"state": paid/approved_past/future/unpaid/unknown, "plan_date", "status", ...}}（呼び出し側が invox の請求書から用意する。invox を使わない会社では渡さない）。
+    その補助科目の窓内の貸方（計上）の行のうち、全てが IR 付きで「paid」（status completed・支払予定日が過去）なら、
+    invox 上は支払済み＝計上日と支払日のずれの可能性として重要度を C に下げ、注記を付ける（指摘から外しはしない。
+    MF の消込が済んでいるかは未払金の補助科目残高で確かめる）。IR が無い行・読めなかった行・未払いのものが1つでもあれば
+    重要度は従来どおりで、確かめられなかった旨だけ添える。invox を使わない会社（invox_ir が空）では何もしない。"""
+    if not invox_ir:
+        return findings
+    year, month_num = (int(x) for x in target_month.split("-"))
+    window, y, m = set(), year, month_num
+    for _ in range(lookback_months):
+        window.add(f"{y:04d}-{m:02d}")
+        m -= 1
+        if m == 0:
+            m, y = 12, y - 1
+    credits = {}  # (科目, 補助科目の表示名) -> [IR or None, ...]（貸方＝計上の行）
+    for j in journals or []:
+        if j.get("is_realized") is False or (j.get("transaction_date") or "")[:7] not in window:
+            continue
+        hit = _INVOX_IR_RE.search(str(j.get("memo") or "")) or next(
+            (r for r in (_INVOX_IR_RE.search(str(b.get("remark") or "")) for b in j.get("branches") or []) if r), None)
+        ir = hit.group(1) if hit else None
+        for b in j.get("branches") or []:
+            c = b.get("creditor")
+            if c and c.get("account_name") == "未払金":
+                sub = c.get("sub_account_name") or c.get("trade_partner_name") or c.get("account_name")
+                credits.setdefault((c["account_name"], sub), []).append(ir)
+    for f in findings:
+        if f.get("check") != "stale_subaccount" or f.get("side") != "貸方" or f.get("account_name") != "未払金":
+            continue
+        sub = f.get("sub_account_name")
+        irs = credits.get((f["account_name"], f["account_name"] if sub == "(補助科目なし)" else sub))
+        if not irs or any(i is None for i in irs):
+            continue
+        states = {i: (invox_ir.get(i) or {}).get("state") or "unknown" for i in irs}
+        if all(st == "paid" for st in states.values()):
+            plans = sorted({(invox_ir[i] or {}).get("plan_date") or "" for i in irs})
+            f["severity"] = "C"
+            f["invox_note"] = (f"invox上は支払済みです（メモの請求ID {len(states)}件、支払予定日 {plans[0]}"
+                               + (f"〜{plans[-1]}" if plans[-1] != plans[0] else "") + "、出力済み。invoxの状態からの判定で、出金そのものは未確認）。"
+                               "計上日と支払日のずれの可能性があります。MFの消込が済んでいるかは補助科目の残高で確かめてください")
+        else:
+            bad = sorted(f"{i}：{st}" for i, st in states.items() if st != "paid")
+            f["invox_note"] = "invoxで支払済みと確かめられないものがあります（" + "・".join(bad[:3]) + "）"
+    return findings
+
+
 def _normalize_remark(text):
     """摘要の照合用に、空白・数字（「5月分」「2026/07」等の月替わりで変わる部分）を
     取り除いた文字列を返す。全角数字・全角空白も対象。"""
@@ -651,24 +752,30 @@ def _who_key(s):
 
 
 def check_cross_route_duplicate(journals, target_month, window_days=31,
-                                accounts=CROSS_ROUTE_ACCOUNTS):
+                                accounts=CROSS_ROUTE_ACCOUNTS, same_month_only=False):
     """同じ相手・同じ金額の負債の計上（買掛金・未払金等の貸方）が、入力の経路の違う仕訳で2回入っていないか。
     手入力とCSV取り込み、手入力と請求書連携のように、別々の経路で同じ請求書を計上した二重計上を拾う。
     実例：買掛金で、手入力2件とCSV取り込み1件が同じ請求書を計上していた。
     相手は補助科目か取引先、金額は行ごとの税込、借方の科目も同じもの。片方が対象月に入り、日付の差が window_days 以内の組を挙げる。
-    （借方の科目が違えば別の取引とみなす：同じ立替者の同額の立替〈ホテル代とヘアメイク代〉を拾わないため）"""
+    （借方の科目が違えば別の取引とみなす：同じ立替者の同額の立替〈ホテル代とヘアメイク代〉を拾わないため）
+    誤検知を減らすため次のように絞っている（ある会社で、8月と9月の同額の組ばかり57件が誤検知になった）：
+    - 両方に明細ID（transaction_id）があり互いに違うものは、別々の銀行・カード明細から立った別取引なので拾わない
+    - same_month_only=True にすると、取引日の月が違う組は拾わない（毎月同額の定例請求を二重と見ないため）
+    - 月またぎの組でも、同じ相手・金額が3か月以上に現れるものは毎月の定例請求として拾わない（1回きりの月またぎは拾う）
+    - 1明細行は1組にしか使わない（日付順に最初の相手と組み、使った行は再び組まない。同じ仕訳の別の行は別に組める）
+    - 期首残高の仕訳（JOURNAL_TYPE_OPENING）は対象にしない"""
     import datetime as _dt
     rows = []
     seen = set()
     for j in journals:
         jid = j.get("id")
-        if jid in seen or j.get("is_realized") is False:
+        if jid in seen or j.get("is_realized") is False or j.get("entered_by") == "JOURNAL_TYPE_OPENING":
             continue
         seen.add(jid)
         date = (j.get("transaction_date") or "")[:10]
         if not date:
             continue
-        for b in j.get("branches") or []:
+        for bi, b in enumerate(j.get("branches") or []):
             c = b.get("creditor") or {}
             if c.get("account_name") not in accounts:
                 continue
@@ -678,17 +785,31 @@ def check_cross_route_duplicate(journals, target_month, window_days=31,
                 continue
             debit = (b.get("debitor") or {}).get("account_name")
             rows.append({"key": (c["account_name"], _who_key(who), amount, debit), "who": who, "date": date,
-                         "journal_id": jid, "number": j.get("number"), "route": _route(j),
+                         "journal_id": jid, "line": (jid, bi), "transaction_id": j.get("transaction_id") or "", "number": j.get("number"), "route": _route(j),
                          "account_name": c["account_name"], "value": amount})
     groups = {}
     for r in rows:
         groups.setdefault(r["key"], []).append(r)
     findings, reported = [], set()
+    used = set()
+    # 同じ（科目・相手・金額・借方）が3か月以上に現れるものは毎月の定例請求とみなす
+    months_by_key = {}
+    for r in rows:
+        months_by_key.setdefault(r["key"], set()).add(r["date"][:7])
     for key, items in groups.items():
         items.sort(key=lambda r: r["date"])
         for i, a in enumerate(items):
             for b in items[i + 1:]:
                 if a["route"] == b["route"] or a["journal_id"] == b["journal_id"]:
+                    continue
+                if a["line"] in used or b["line"] in used:
+                    continue
+                if a["transaction_id"] and b["transaction_id"] and a["transaction_id"] != b["transaction_id"]:
+                    continue
+                if same_month_only and a["date"][:7] != b["date"][:7]:
+                    continue
+                # 月またぎの組は、同じ相手・金額が他の月にも計上されている（3か月以上）なら定例請求として拾わない
+                if a["date"][:7] != b["date"][:7] and len(months_by_key[key]) >= 3:
                     continue
                 if a["date"][:7] != target_month and b["date"][:7] != target_month:
                     continue
@@ -699,6 +820,7 @@ def check_cross_route_duplicate(journals, target_month, window_days=31,
                 if pair in reported:
                     continue
                 reported.add(pair)
+                used.update((a["line"], b["line"]))
                 findings.append({
                     "check": "cross_route_duplicate", "severity": "A",
                     "transaction_date": b["date"], "account_name": a["account_name"],
@@ -769,6 +891,89 @@ def check_prepaid_expense_amortization_missing(journals, target_month):
 _SEVERITY_LABELS = {"A": "要確認", "B": "確認推奨", "C": "参考"}
 
 
+# 法人格の表記（長いものから消す。「医療法人社団」を「医療法人」より先に）
+_PARTNER_FORMS = sorted(["株式会社", "有限会社", "合同会社", "合名会社", "合資会社", "一般社団法人", "一般財団法人",
+                         "公益社団法人", "公益財団法人", "特定非営利活動法人", "NPO法人", "医療法人社団", "医療法人財団",
+                         "医療法人", "社会福祉法人", "学校法人", "宗教法人", "税理士法人", "弁護士法人", "司法書士法人",
+                         "行政書士法人", "社会保険労務士法人", "監査法人", "有限責任事業組合",
+                         "(株)", "(有)", "(同)", "(名)", "(資)", "(医)", "(一社)", "(一財)", "(公社)", "(公財)", "(特非)"],
+                        key=len, reverse=True)
+
+
+class _PartnerNorm:
+    """取引先の名寄せの正規化（NFKCの後、法人格と空白を除く）。登録時の名寄せ判定と同じ考え方。"""
+
+    @staticmethod
+    def normalize(name):
+        import re
+        import unicodedata
+        s = unicodedata.normalize("NFKC", name or "")
+        for w in _PARTNER_FORMS:
+            s = s.replace(w, "")
+        return re.sub(r"\s+", "", s)
+
+    @staticmethod
+    def normalize_invoice(number):
+        import re
+        import unicodedata
+        return re.sub(r"[\s-]", "", unicodedata.normalize("NFKC", number or "")).upper()
+
+
+def _partner_norm():
+    return _PartnerNorm
+
+
+def _partner_pair_reason(a, b, P):
+    from difflib import SequenceMatcher
+    na, nb = P.normalize(a.get("name")), P.normalize(b.get("name"))
+    ia, ib = P.normalize_invoice(a.get("invoice_registration_number")), P.normalize_invoice(b.get("invoice_registration_number"))
+    if ia and ia == ib:
+        return "登録番号が同じ"
+    if ia and ib:  # 両方に違う登録番号があれば別の事業者
+        return None
+    if na and na == nb:
+        return "法人格と空白を除くと同じ名前"
+    short, long_ = sorted((na, nb), key=len)
+    if len(short) >= 4 and short in long_:  # 3字だと「リンク」が「ナレッジ・リンクス」に当たる（実測）
+        return "片方の名前がもう片方に含まれる"
+    if min(len(na), len(nb)) >= 4 and SequenceMatcher(None, na, nb).ratio() >= 0.85:
+        return "名前がよく似ている"
+    ka, kb = P.normalize(a.get("search_key")), P.normalize(b.get("search_key"))
+    if len(ka) >= 4 and ka == kb:
+        return "検索キー（読み）が同じ"
+    return None
+
+
+def check_similar_partners(partners, journals, target_month, known_safe_pairs=frozenset()):
+    """取引先マスタに、同じ相手の二重登録の疑いがある組がないか。
+    登録番号があれば確認なしで取引先を作る運用（journal-entry-quality.md）の事後の安全網。
+    毎月同じ組が出続けないよう、どちらかが対象月の仕訳で使われている組だけを出す。
+    同じ相手でないと確かめた組は config の partner_similar_known_safe（[取引先コード, 取引先コード] の並び）で外す。"""
+    P = _partner_norm()
+    used = set()
+    for j in journals or []:
+        if str(j.get("transaction_date") or "")[:7] != target_month:
+            continue
+        for b in j.get("branches") or []:
+            for side in ("debitor", "creditor"):
+                n = (b.get(side) or {}).get("trade_partner_name")
+                if n:
+                    used.add(n)
+    live = [p for p in partners or [] if p.get("available", True) and p.get("name")]
+    out = []
+    for i, a in enumerate(live):
+        for b in live[i + 1:]:
+            if a["name"] not in used and b["name"] not in used:
+                continue
+            if frozenset((a.get("code") or a["name"], b.get("code") or b["name"])) in known_safe_pairs:
+                continue
+            why = _partner_pair_reason(a, b, P)
+            if why:
+                out.append({"check": "similar_partners", "severity": "B", "names": [a["name"], b["name"]],
+                            "codes": [a.get("code") or "", b.get("code") or ""], "reason": why})
+    return out
+
+
 def describe_finding(finding):
     """findingの種類に応じた簡潔な日本語説明を返す。"""
     check = finding["check"]
@@ -792,6 +997,8 @@ def describe_finding(finding):
         return f"「{finding['account_name']}（{finding['who']}）」の経路違いの二重計上候補"
     if check == "missing_subaccount":
         return f"「{finding['account_name']}」の補助科目の付け忘れ候補"
+    if check == "similar_partners":
+        return f"取引先の二重登録の疑い（{finding['names'][0]}／{finding['names'][1]}）"
     if check == "profit_trend":
         return "営業赤字" if finding["current"] < 0 else "営業利益の大幅な減少"
     return check
@@ -879,6 +1086,7 @@ def format_finding_detail(finding):
             "確認事項：\n"
             "通常の支払・入金サイトを超えて滞留していないか確認してください（簡易判定のため、"
             "サイトがまだ到来していないだけの正常なケースも含まれます）。"
+            + (f"\n\ninvox照合：{finding['invox_note']}" if finding.get("invox_note") else "")
         )
     if check == "upsider_billing_duplicate":
         return (
@@ -935,6 +1143,15 @@ def format_finding_detail(finding):
             "対象月は補助科目なしで計上されています。\n\n"
             "確認事項：\n"
             "補助科目の付け忘れでないか確認し、必要なら補助科目を付けてください。"
+        )
+    if check == "similar_partners":
+        (a, b), (ca, cb) = finding["names"], finding["codes"]
+        return (
+            f"取引先：{a}（{ca}）／{b}（{cb}）\n"
+            f"理由：{finding['reason']}\n\n"
+            "確認事項：\n"
+            "同じ相手なら、片方に寄せてもう片方を使わない設定にしてください（過去の仕訳は付け替えない）。"
+            "別の相手なら、会社の設定 partner_similar_known_safe に取引先コードの組を足すと次から出ません。"
         )
     if check == "profit_trend":
         hist = "、".join(f"{m}：{v:,}円" for m, v in finding["history"])
@@ -1048,7 +1265,9 @@ def run_monthly_check(input_data, config=None):
 
         try:
             journals = input_data.get("journals") or []
-            findings += check_stale_subaccounts(journals, target_month, lookback_months=stale_lookback_months)
+            stale = check_stale_subaccounts(journals, target_month, lookback_months=stale_lookback_months)
+            findings += annotate_stale_with_invox(stale, journals, target_month, input_data.get("invox_ir") or {},
+                                                  lookback_months=stale_lookback_months)
         except Exception as e:
             errors.append(f"BS科目の滞留チェック: {e}")
 
@@ -1069,6 +1288,16 @@ def run_monthly_check(input_data, config=None):
             findings += check_prepaid_expense_amortization_missing(journals, target_month)
         except Exception as e:
             errors.append(f"前払費用の当月償却漏れチェック: {e}")
+
+    if fetch_errors.get("trade_partners"):
+        errors.append(f"取引先の二重登録チェック: {fetch_errors['trade_partners']}")
+    elif input_data.get("trade_partners") is not None and not fetch_errors.get("journals"):
+        try:
+            safe = {frozenset(p) for p in config.get("partner_similar_known_safe", []) if len(p) == 2}
+            findings += check_similar_partners(input_data["trade_partners"], input_data.get("journals") or [],
+                                               target_month, safe)
+        except Exception as e:
+            errors.append(f"取引先の二重登録チェック: {e}")
 
     if fetch_errors.get("trial_pl"):
         errors.append(f"勘定科目の増減チェック: {fetch_errors['trial_pl']}")
@@ -1119,5 +1348,13 @@ def run_monthly_check(input_data, config=None):
         input_data.get("trial_pl_totals_by_month") or {}, target_month)
     if trend:
         report = report.rstrip("\n") + "\n\n" + trend
+    if not fetch_errors.get("journals") and not fetch_errors.get("trial_bs"):
+        try:
+            officer = build_officer_loan_section(
+                input_data.get("journals") or [], input_data.get("trial_bs") or {}, target_month)
+        except Exception as e:  # この節が壊れても他の結果は出す
+            officer = f"## 役員との貸借\n\n集計に失敗しました（{e}）。"
+        if officer:
+            report = report.rstrip("\n") + "\n\n" + officer
     return report.rstrip("\n") + "\n"
 

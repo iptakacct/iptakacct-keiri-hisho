@@ -68,6 +68,10 @@ row&&row.querySelector('span.js-select-item-list-item-excise-id')?.dataset.value
 ## 3. モーダルを開いて入力し、登録する
 
 画面下の固定フッター（`.ca-fixed-footer-content`）の「補助科目追加」を押し、モーダルに入れて「登録」を押す。
+✅ 勘定科目を `jQuery(...).val(id).trigger('change')` で選ぶと、税区分は科目と同じものに自動で変わり、そのまま登録できたことがある。
+⚠️ hidden の書き換えだけでは税区分が「対象外仕」のまま残り、登録が成立しなかったことがある。
+そのときは、補助科目名と勘定科目だけJSで入れ、**税区分は画面の選択欄で選び、登録ボタンを実クリック**する。登録後は `read <会社> "/accounts"` で、名前と tax_id を必ず確かめる。
+
 **1回のJSで、入力と hidden の税区分の書き換えと登録までを続けて行う**（税区分はReactのセレクトで、実体は hidden の `input[name="sub_item[excise_id]"]`）：
 
 ```js

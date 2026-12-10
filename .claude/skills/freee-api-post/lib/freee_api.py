@@ -17,6 +17,8 @@ from datetime import datetime, timedelta, timezone
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)),
                                 "..", "..", "mf-api-post", "lib"))
 import mf_lock  # noqa: E402
+import oauth_refresh  # noqa: E402  （トークン更新の共通部品）
+import http_retry  # noqa: E402  （HTTPの再試行の共通部品）
 
 TOKEN_ENDPOINT = "https://accounts.secure.freee.co.jp/public_api/token"
 AUTHORIZE_ENDPOINT = "https://accounts.secure.freee.co.jp/public_api/authorize"
@@ -116,22 +118,14 @@ def ensure_access_token(credentials_path: str) -> str:
     """必要ならrefresh_tokenでトークンを更新し、有効なaccess_tokenを返す。
     更新した場合はファイルにアトミックに保存する（refresh_tokenは1回使い切りのため、
     保存を忘れると次回の更新に失敗する）。"""
-    creds = load_credentials(credentials_path)
-    if not token_needs_refresh(creds["expires_at"]):
-        return creds["access_token"]
-
     # 同じ認証情報を使う処理が重なると、後発は使用済みのrefresh_tokenで更新して失敗する。
-    # 更新の前後だけロックを取り、取ったら読み直す（待つ間に先客が更新していればそれを使う）
-    with mf_lock.company_lock(token_lock_name(credentials_path)):
-        creds = load_credentials(credentials_path)
-        if not token_needs_refresh(creds["expires_at"]):
-            return creds["access_token"]
-        token_response = refresh_token_pair(
-            creds["client_id"], creds["client_secret"], creds["refresh_token"]
-        )
-        creds = merge_token_response(creds, token_response)
-        save_credentials_atomic(credentials_path, creds)
-        return creds["access_token"]
+    # ロックの中で読み直して更新し、それでも失敗したら勝った側に乗り換える（共通部品 oauth_refresh。MF・invox と同じ形）
+    return oauth_refresh.refresh_if_needed(
+        credentials_path, load=load_credentials, save=save_credentials_atomic,
+        is_fresh=oauth_refresh.make_is_fresh(token_needs_refresh),
+        refresh=lambda c: refresh_token_pair(c["client_id"], c["client_secret"], c["refresh_token"]),
+        merge=merge_token_response, lock_name=token_lock_name(credentials_path),
+        errors=(FreeeApiError,), lock=mf_lock.company_lock)
 
 
 def token_lock_name(credentials_path: str) -> str:
@@ -139,23 +133,49 @@ def token_lock_name(credentials_path: str) -> str:
     return f"freee-token-{digest}"
 
 
-def api_call(access_token: str, company_id: int, method: str, path: str, json_body: dict | None = None) -> dict:
+def api_call(access_token: str, company_id: int, method: str, path: str, json_body: dict | None = None,
+             company_query: bool = True) -> dict:
+    """company_query=False は company_id をクエリに付けない。明細系・ルール適用のAPI
+    （wallet_txns/{id}/create_deal、user_matchers/apply 等）は本文で受け取り、クエリにあると400で弾く。"""
     url = f"{API_BASE}{path}"
-    parsed = urllib.parse.urlsplit(url)
-    query = urllib.parse.parse_qsl(parsed.query)
-    query.append(("company_id", str(company_id)))
-    url = urllib.parse.urlunsplit(parsed._replace(query=urllib.parse.urlencode(query)))
+    if company_query:
+        parsed = urllib.parse.urlsplit(url)
+        query = urllib.parse.parse_qsl(parsed.query)
+        query.append(("company_id", str(company_id)))
+        url = urllib.parse.urlunsplit(parsed._replace(query=urllib.parse.urlencode(query)))
 
     data = json.dumps(json_body).encode("utf-8") if json_body is not None else None
-    req = urllib.request.Request(url, data=data, method=method)
-    req.add_header("Authorization", f"Bearer {access_token}")
-    if data is not None:
-        req.add_header("Content-Type", "application/json")
+
+    def build():
+        req = urllib.request.Request(url, data=data, method=method)
+        req.add_header("Authorization", f"Bearer {access_token}")
+        if data is not None:
+            req.add_header("Content-Type", "application/json")
+        return req
+    # 読み取りは429・5xx・通信断を、書き込みは429だけやり直す（共通部品 http_retry）
     try:
-        with urllib.request.urlopen(req, timeout=HTTP_TIMEOUT_SECONDS) as resp:
-            return json.loads(resp.read().decode("utf-8"))
+        _, _, body = http_retry.open_with_retry(build, timeout=HTTP_TIMEOUT_SECONDS)
+        return json.loads(body.decode("utf-8")) if body.strip() else {}
     except urllib.error.HTTPError as e:
         raise FreeeApiError(f"HTTP {e.code}: {e.read().decode('utf-8', 'replace')}") from e
+
+
+def api_download(access_token: str, company_id: int, path: str) -> tuple:
+    """ファイルを落とす GET（ファイルボックスの証憑の /download 等）。(本文のバイト列, Content-Type) を返す。"""
+    parsed = urllib.parse.urlsplit(f"{API_BASE}{path}")
+    query = urllib.parse.parse_qsl(parsed.query) + [("company_id", str(company_id))]
+    url = urllib.parse.urlunsplit(parsed._replace(query=urllib.parse.urlencode(query)))
+
+    def build():
+        req = urllib.request.Request(url, method="GET")
+        req.add_header("Authorization", f"Bearer {access_token}")
+        return req
+    try:
+        _, headers, body = http_retry.open_with_retry(build, timeout=HTTP_TIMEOUT_SECONDS)
+    except urllib.error.HTTPError as e:
+        raise FreeeApiError(f"HTTP {e.code}: {e.read().decode('utf-8', 'replace')}") from e
+    content_type = headers.get("Content-Type", "") if headers is not None else ""
+    return body, content_type
 
 
 def verify_single_company(companies_response: list, expected_company_id: int,

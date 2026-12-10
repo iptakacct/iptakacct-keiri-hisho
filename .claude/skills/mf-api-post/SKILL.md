@@ -33,25 +33,40 @@ description: 「マネーフォワードの認証セットアップして」「�
 - 読めるのは一覧・1件取得・レポートだけ（`lib/mf_read.py` の許可リスト）。書き込み系のパス（`/transactions/{id}/journalize` 等）は読ませない
 - 呼ぶたびに `/offices` で接続先の事業者コードを確認し、`companies.json` と食い違えば止まる（会社名と事業者コードを画面に出す）。MCPの `currentOffice` は不要
 - 既定の保存先：`<インスタンス>/work/mf-read/<事業者コード>_<日時>.json`。画面には件数と保存先だけを出す（大きな取得でターミナルが埋まらないように）。`--out` で保存先を指定できる。保存先のJSONはPythonで読む
+- **パスは複数並べられる**。会社の確認は1回で済む。保存先は `--out-dir <フォルダ>` に `01.json`・`02.json`…（並べた順。省くと既定の保存先と同じ名前のフォルダ）。複数のときは `--out` は使えない。1つでも許可外のパスがあれば何も読まない。`--all-pages` は仕訳・明細の一覧にだけ効き、ほかのパスは1回のGETのまま
+- 仕訳に未実現のもの（`is_realized: false`）が入っていれば、件数を注意として出す（下記）
 - `--all-pages` は一覧を最後まで取る。**`/journals`・`/transactions` だけに使うこと**。`/trade_partners`・`/departments`・`/sub_accounts` には付けない（実際のMF APIが `page`・`per_page` を受け付けず `unsupported_query_parameter` でHTTP 400になる。この3つは1回のGETで全件返る）
 - パス例：
   - 未仕訳の明細：`read <会社> "/transactions?start_date=2026-09-01&end_date=2026-09-30" --all-pages` を取り、`journalizing_status == "none"` で絞る（`journalizing_statuses[]` はHTTP 400 `unsupported_query_parameter`）
   - 仕訳：`read <会社> "/journals?start_date=2026-09-01&end_date=2026-09-30" --all-pages`
-  - 連携口座：`read <会社> "/connected_accounts"`
+  - 連携口座：`read <会社> "/connected_accounts"`（各口座の `retrieval_status`〔取得状態〕・`last_synced_time`〔最終取得日時〕も読める。「正常」以外や、最終取得が何日も前のまま止まっている口座は、連携切れの疑いとして報告する。手入力の口座は `is_manual: true`）
   - 科目・補助科目・税区分・取引先・部門：`/accounts`・`/sub_accounts`・`/taxes`・`/trade_partners`・`/departments`
   - 試算表：`/reports/trial_balance_pl?start_date=...&end_date=...`（BSは `trial_balance_bs`、`with_sub_accounts=true` で補助科目別）
   - 月次推移：`/reports/transition_pl?type=monthly&fiscal_year=2026`（`start_date`/`end_date` は受け付けない。`type` 必須、`fiscal_year` は期首の年。BSは `/reports/transition_bs`）
   - 仕訳1件：`/journals/<id>`
 - 仕訳の期間指定は会計期間をまたげない（MFの仕様）
 
+## ⚠️ 未実現の仕訳（is_realized: false）は試算表に入らない
+
+`/journals` は、クラウド請求書の連携などで作られた**未実現の仕訳**も返す（`is_realized: false`）。試算表・決算書には入らない。
+**仕訳から残高を手で集計するときは、必ず `is_realized is False` の仕訳を除く**（除き忘れると、実在しない預金や売掛金のマイナスがあるように見える。ある会社では、未実現の消込を含めて集計し「売掛金が多数の取引先でマイナス」と誤って報告した）。`mf_settle`（`open-items`）は除いて数える。削除は不要。
+
+## MFの夜間メンテナンスをよける
+
+`mf-maintenance.json`（雛形は `mf-maintenance.example.json`。無ければ判定しない）の時間帯は、`mf_api` がMFに問い合わせず `MfMaintenanceWindow` で止める。トークンの更新も同じ。文面は503の `"status":"maintenance"` と同じなので、通知側でメンテナンスとして扱い、続いても知らせないようにできる。延長・終了の告知が出たら `until` を直す。環境変数 `MF_MAINTENANCE_CHECK=0` で判定を止められる（テスト用）。
+
 ## ファイル構成
 
 - `companies.example.json`：会社ごとの設定の雛形
 - `lib/mf_api.py`：マネーフォワードAPIとのやりとり（トークン管理・GET）
 - `lib/mf_lock.py`：トークン更新の会社ごとのロック
+- `lib/oauth_refresh.py`：使い捨てリフレッシュトークンの更新手順の共通部品（ロック→読み直し→更新→失敗時は勝った側に乗り換え→保存）
+- `lib/http_retry.py`：HTTP呼び出しの再試行の共通部品（読み取りは429・5xx・通信断、書き込みは429だけ）
+- `mf-maintenance.example.json`：夜間メンテナンスの時間帯の設定例
+- `lib/conftest.py`：テスト中に本物の通信・送信を止める
 - `lib/mf_paging.py`：一覧をページの最後まで取る共通ロジック
 - `lib/mf_read.py`：`read` の許可リストとページング
-- `lib/mf_settle.py`：未消込の計上を同額の消込と1対1で対にする純粋関数（`open-items` が使う）
+- `lib/mf_settle.py`：未消込の計上を同額の消込と1対1で対にする純粋関数（`open-items` が使う。未実現の仕訳は除く。`combos=True` で、同額の計上が無い消込をまとめ払いとみなし、合計がちょうど合う当て方が1通りだけなら消す）
 - `lib/mf_cli.py`：CLIサブコマンド（`authorize-start`・`authorize-finish`・`healthcheck`・`read`・`show-journal`・`find-journals`・`open-items`）。ログは `<instance>/work/mf-api-post.log`
 - `lib/find_python.sh`：`python3`/`python` のどちらが実行可能かを判定するヘルパー
 - `scripts/mf-authorize-start.sh`・`scripts/mf-authorize-finish.sh`：セットアップ（認可）用
@@ -66,7 +81,8 @@ description: 「マネーフォワードの認証セットアップして」「�
 - スコープ指定が認可URLに必須（freeeはアプリ登録時の権限設定のみ）
 - アクセストークン1時間・リフレッシュトークン540日（freeeは6時間・90日）
 - **リフレッシュトークンは使い捨て**（更新のたびに新しい値が発行され古い値は消える）。同じ認証情報を同時に使う処理が重なると後発は `invalid_grant` になる。`ensure_access_token` は更新の前後で会社ごとのロックを取り、失敗時は読み直して勝った側に乗り換える
-- 秒間のAPI呼び出し数に上限があり、429が返る。`_request` が間隔を空けて再試行する。ページ送りの間にも約1.5秒空ける
+- 秒間のAPI呼び出し数に上限があり、429が返る。`_request` が間隔を空けて再試行する（5xx・通信の途中切れ・応答なしも読み取りなので再試行する）。ページ送りの間にも約1.5秒空ける
+- 実行中に401（トークン切れ）が返ったら、`ensure_access_token` で取ったトークンに限り1回だけ更新してやり直す（長い処理の途中で1時間の期限が来ても止まらない）
 
 ## 内税入力の読み取りの注意
 

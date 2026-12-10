@@ -249,6 +249,13 @@ def cmd_show_journal(args: argparse.Namespace, *, sleep=None) -> int:
     return 0
 
 
+def _count_unrealized(data, key) -> int:
+    """仕訳の一覧のうち未実現（is_realized が False）の件数。仕訳帳・試算表に入らないものを集計に混ぜないための表示用。"""
+    if key != "journals" or not isinstance(data, dict):
+        return 0
+    return sum(1 for j in data.get("journals") or [] if isinstance(j, dict) and j.get("is_realized") is False)
+
+
 def cmd_read(args: argparse.Namespace, *, sleep=None) -> int:
     """MF会計APIを読むだけ（GET）。MCPの get 系ツール（getJournals・getAccounts等）の代わり
     （読み取り専用）。会社の切り替え（マネフォMCPの事業者切替）が要らない。
@@ -265,30 +272,46 @@ def cmd_read(args: argparse.Namespace, *, sleep=None) -> int:
     def get(path):
         return mf_api.api_call(token, "GET", path)
 
+    # 複数のパスを1回で読める（会社の確認と待ちを1回で済ませる）。
+    # 2つ以上のときは --out の代わりに --out-dir へ 01.json, 02.json …（指定した順）で保存する
+    paths = args.path if isinstance(args.path, list) else [args.path]
+    out_dir_arg = getattr(args, "out_dir", None)
+    if len(paths) > 1 and args.out:
+        print("--out はパスが1つのときだけ使えます。2つ以上のときは --out-dir を指定してください")
+        return 1
     try:
-        mf_read.check_path(args.path)
+        for path in paths:
+            mf_read.check_path(path)
     except ValueError as e:
         print(str(e))
         return 1
     mf_api.verify_single_office(get("/offices"), company["office_id"])
-    sleep(_API_CALL_INTERVAL_SECONDS)
-    data = mf_read.read(get, args.path, args.all_pages, sleep)
-    out = args.out or mf_read.default_out(args.repo_root, company)
-    out_dir = os.path.dirname(out)
-    if out_dir:
-        os.makedirs(out_dir, exist_ok=True)
-    with open(out, "w", encoding="utf-8") as f:
-        json.dump(data, f, ensure_ascii=False)
-    key = mf_read.list_key(args.path)
-    n = len(data.get(key) or []) if key else 1
-    print(f"{company['name']}（{company['office_id']}）：{n}件 → {out}")
-    total_pages = int((data.get("metadata") or {}).get("total_pages") or 0) if isinstance(data, dict) else 0
-    if not args.all_pages and total_pages > 1:
-        print(f"注意：1ページ目だけです（全{total_pages}ページ）。全件は --all-pages を付けて取り直してください")
-    append_log(args.repo_root, company["instance"], f"read: {company['name']} {args.path} → {n}件 {out}")
+    default = mf_read.default_out(args.repo_root, company)
+    for n_path, path in enumerate(paths, 1):
+        sleep(_API_CALL_INTERVAL_SECONDS)
+        data = mf_read.read(get, path, args.all_pages, sleep)
+        if len(paths) == 1 and not out_dir_arg:
+            out = args.out or default
+        else:
+            out = os.path.join(out_dir_arg or os.path.splitext(default)[0], f"{n_path:02d}.json")
+        out_dir = os.path.dirname(out)
+        if out_dir:
+            os.makedirs(out_dir, exist_ok=True)
+        with open(out, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False)
+        key = mf_read.list_key(path)
+        n = len(data.get(key) or []) if key else 1
+        label = f" {path}" if len(paths) > 1 else ""
+        print(f"{company['name']}（{company['office_id']}）{label}：{n}件 → {out}")
+        total_pages = int((data.get("metadata") or {}).get("total_pages") or 0) if isinstance(data, dict) else 0
+        if not args.all_pages and total_pages > 1:
+            print(f"注意：1ページ目だけです（全{total_pages}ページ）。全件は --all-pages を付けて取り直してください")
+        unrealized = _count_unrealized(data, key)
+        if unrealized:
+            print(f"注意：未実現の仕訳（is_realized: false、クラウド請求書の入金の印）が{unrealized}件入っています。"
+                  "仕訳帳・試算表には入らないので、残高・消込・重複の判断では除いてください（削除も不要）")
+        append_log(args.repo_root, company["instance"], f"read: {company['name']} {path} → {n}件 {out}")
     return 0
-
-
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -332,9 +355,11 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_read = sub.add_parser("read", allow_abbrev=False)
     p_read.add_argument("company_key")
-    p_read.add_argument("path")
+    p_read.add_argument("path", nargs="+", help="読むパス（複数可。会社の確認は1回で済む）")
     p_read.add_argument("--all-pages", dest="all_pages", action="store_true")
-    p_read.add_argument("--out", default=None)
+    p_read.add_argument("--out", default=None, help="保存先（パスが1つのとき）")
+    p_read.add_argument("--out-dir", dest="out_dir", default=None,
+                        help="保存先のフォルダ（01.json, 02.json …を指定した順に作る）")
     p_read.set_defaults(func=cmd_read)
 
     return parser

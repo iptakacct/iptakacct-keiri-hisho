@@ -182,28 +182,55 @@ def _month_range(year, month):
     return f"{year:04d}-{month:02d}-01", f"{year:04d}-{month:02d}-{last:02d}"
 
 
-def has_salary_journal(token, company_id, year, month) -> bool:
+def target_dates(statements=None) -> set[str]:
+    """その支給回の給与の取引が立つ日。会計連携の取引は締め日の日付で立つ
+    （例：末締め翌月末払いでは、11/30支給分の取引は10/31付けになる）。
+    支給日は使わない（翌月払いでは前の支給回の支給日が今回の締め日と重なり、前の回の取引で完了にしてしまうため）。
+    締め日が無い・実在しない明細だけ、支給日で代える。"""
+    out = set()
+    for st in statements or []:
+        for key in ("closing_date", "pay_date"):
+            raw = str((st or {}).get(key) or "").strip()[:10]
+            try:
+                out.add(datetime.date.fromisoformat(raw).isoformat())
+                break
+            except ValueError:
+                continue
+    return out
+
+
+def has_salary_journal(token, company_id, year, month, statements=None) -> bool:
     accounts = freee_api.api_call(token, company_id, "GET",
                                   "/api/1/account_items")["account_items"]
     ids = {a["id"] for a in accounts if a["name"] in SALARY_ACCOUNT_NAMES}
     if not ids:
         return False
-    start, end = _month_range(year, month)
-    journals = freee_api.api_call(
-        token, company_id, "GET",
-        f"/api/1/manual_journals?start_issue_date={start}&end_issue_date={end}&limit=100"
-    ).get("manual_journals", [])
-    deals = freee_api.api_call(
-        token, company_id, "GET",
-        f"/api/1/deals?start_issue_date={start}&end_issue_date={end}&limit=100"
-    ).get("deals", [])
-    for j in journals:
-        if any(d.get("account_item_id") in ids for d in j.get("details", [])):
+    days = sorted(target_dates(statements))
+    # 明細から日付が取れたときはその日だけを1日ずつ探す（別の支給回・間の日の伝票を拾わない）。取れなければ支給月で探す
+    ranges = [(d, d) for d in days] or [_month_range(year, month)]
+
+    def hit(row, only_day=None) -> bool:
+        if days and str(row.get("issue_date") or "")[:10] != only_day:
+            return False
+        return any(x.get("account_item_id") in ids for x in row.get("details", []))
+    def range_has_journal(start, end) -> bool:
+        # 101件以上の月でも見落とさないよう、振替伝票は最後のページまで読み、取引は給与の科目で絞る
+        journals = fetch_all_pages(
+            token, company_id,
+            f"/api/1/manual_journals?start_issue_date={start}&end_issue_date={end}",
+            "manual_journals", 100)
+        if any(hit(j, start) for j in journals):
             return True
-    for d in deals:
-        if any(x.get("account_item_id") in ids for x in d.get("details", [])):
-            return True
-    return False
+        for aid in sorted(ids):
+            deals = fetch_all_pages(
+                token, company_id,
+                f"/api/1/deals?account_item_id={aid}&start_issue_date={start}&end_issue_date={end}",
+                "deals", 100)
+            if any(hit(d, start) for d in deals):
+                return True
+        return False
+    # 1回の支給に締め日が複数あるときは、すべての日に伝票があって初めて「済み」とする
+    return all(range_has_journal(start, end) for start, end in ranges)
 
 
 def post_webhook(url: str, text: str) -> None:
@@ -237,8 +264,8 @@ def main(argv=None) -> int:
             year, month = pay_month(today, pr.get("pay_month_offset", 0))
             token = freee_api.ensure_access_token(
                 os.path.join(str(REPO_ROOT), co["credentials_path"]))
-            cur = [summarize(s) for s in
-                   fetch_statements(token, co["company_id"], year, month)]
+            raw = fetch_statements(token, co["company_id"], year, month)
+            cur = [summarize(s) for s in raw]
             if args.mode == "remind":
                 py, pm = pay_month(datetime.date(year, month, 1), -1)
                 prev = [summarize(s) for s in
@@ -250,7 +277,7 @@ def main(argv=None) -> int:
                 journal = False
             else:
                 journal = (bool(cur) and all(s["fixed"] for s in cur)
-                           and has_salary_journal(token, co["company_id"], year, month))
+                           and has_salary_journal(token, co["company_id"], year, month, raw))
                 msg = build_check_message(co["name"], year, month, cur, journal, mention)
             if not should_notify(args.mode, cur, journal):
                 print(f"{co['name']}: 全員確定済みのため通知しません")

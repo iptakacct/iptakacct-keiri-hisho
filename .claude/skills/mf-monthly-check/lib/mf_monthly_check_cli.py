@@ -38,6 +38,20 @@ def run(args):
         "trial_bs_prior_closing": raw_input_data.get("trial_bs_prior_closing"),
         "trial_bs_current_opening": raw_input_data.get("trial_bs_current_opening"),
     }
+    # 繰越のずれの入力。以前はここで渡し忘れていて一度も判定されていなかった
+    # （期首と前期末が大きくずれていた会社でも出なかった）。
+    # 試算表の rows のままでも、extract_account_leaves 済みの {科目名: values} でも受け取る
+    for key in ("trial_bs_prior_closing", "trial_bs_current_opening"):
+        value = raw_input_data.get(key)
+        if isinstance(value, list):
+            value = mf_monthly_check.extract_account_leaves(value)
+        if value:
+            input_data[key] = value
+
+    # 取引先の二重登録チェック（trade_partners）と、invoxの支払状況との突き合わせ（invox_ir）は、あれば渡す
+    for key in ("trade_partners", "invox_ir"):
+        if raw_input_data.get(key) is not None:
+            input_data[key] = raw_input_data[key]
 
     config = raw_input_data.get("config") or {}
     report = mf_monthly_check.run_monthly_check(input_data, config)

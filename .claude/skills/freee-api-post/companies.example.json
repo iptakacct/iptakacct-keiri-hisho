@@ -1,5 +1,5 @@
 {
-  "_comment": "このファイルを companies.json にコピーして使う。company_id はfreeeの事業所ID（認可時にURLで確認できる）。credentials_path は各インスタンスの .claude/scripts/ 配下（credentials* は .gitignore 対象）。任意項目: ignored_company_ids（疎通確認で無視する事業所ID）／auto_post（false にするとこちらから仕訳を書き込む自動処理の対象外。監視・読み取りは続く）／monitor（{enabled:false}で監視対象外、{receipts:false}でファイルボックスの未添付証憑だけ止める）／notify_webhook_env（監視・預金利息の通知先Webhookの .env キー名。無ければ GENERAL_SLACK_WEBHOOK_URL）／payroll（給与確定リマインド。lib/payroll_check.py）。",
+  "_comment": "このファイルを companies.json にコピーして使う。company_id はfreeeの事業所ID（認可時にURLで確認できる）。credentials_path は各インスタンスの .claude/scripts/ 配下（credentials* は .gitignore 対象）。任意項目: ignored_company_ids（疎通確認で無視する事業所ID）／auto_post（false にするとこちらから仕訳を書き込む自動処理の対象外。監視・読み取りは続く）／monitor（{enabled:false}で監視対象外、{receipts:false}でファイルボックスの未添付証憑だけ止める、{auto_attach:true}で同じ日付・同じ金額の取引がちょうど1件の証憑を自動で添付する。既定は無効）／notify_webhook_env（監視・預金利息の通知先Webhookの .env キー名。無ければ GENERAL_SLACK_WEBHOOK_URL）／payroll（給与確定リマインド。lib/payroll_check.py）／auto_reconcile（明細の自動消込。execute:false の間は予定をログに出すだけ。payee_map は振込名義→取引先ID）／auto_create_deal（確立パターンの明細を取引として登録）／auto_create_transfer（自社口座間の資金移動を口座振替に）／auto_ignore_zero（0円の明細を無視）。この4つは既定で無効。auto_create_deal／auto_create_transfer／auto_ignore_zero は execute:true と明記したときだけ書き込み、省略・false の間は予定を出すだけ。有効にする前に dry-run で予定を確かめる。",
   "companies": [
     {
       "name": "株式会社サンプルA",
@@ -18,6 +18,26 @@
         "variance_history_months": 6,
         "variance_materiality_floor": 10000,
         "variance_exempt_accounts": []
+      },
+      "auto_reconcile": {
+        "enabled": false,
+        "execute": false,
+        "payee_map": {}
+      },
+      "auto_create_deal": {
+        "enabled": false,
+        "execute": true,
+        "limit": 20
+      },
+      "auto_create_transfer": {
+        "enabled": false,
+        "execute": true,
+        "limit": 10
+      },
+      "auto_ignore_zero": {
+        "enabled": false,
+        "execute": true,
+        "limit": 20
       },
       "payroll": {
         "enabled": false,

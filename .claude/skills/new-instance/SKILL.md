@@ -20,7 +20,7 @@ description: 「新しいクライアントを追加して」「〇〇社のイ�
    ```
 
 4. ルートの`CLAUDE.md`「インスタンス一覧」に1行追記する
-5. フォルダ名と同じ名前でSlackチャンネルを作成する（`slack_create_conversation`、`channel_name`にはフォルダ名をそのまま使う）。このクライアントの作業内容は、以降このチャンネルに投稿していく（`.claude/rules/output-format.md`参照）
+5. フォルダ名と同じ名前でSlackチャンネルを作成する（`slack_create_conversation`、`channel_name`にはフォルダ名をそのまま使う）。このクライアントの作業内容は、以降このチャンネルに投稿していく（`.claude/rules/output-format.md`参照）。作ったチャンネルのIDを控え、Botを参加させる。会計ソフト・invox の連携（`mf-api-post`・`freee-api-post`・`invox-api` の `companies.json`／`accounts.json`）にこの会社を足すときは、**`slack_channel` にこのチャンネルIDを必ず入れる**（自動通知の出し先。全体チャンネルは不可）
 6. 会計システムがマネーフォワード クラウド会計の場合、`mf-api-post`スキル（自前のMF会計API）で会社を追加・認可する（`.claude/skills/mf-api-post/setup-guide.md`の手順）
    - 前提：先方の会計の画面への管理者追加と、アプリポータルのユーザー登録（アプリ連携）を管理者に依頼済みであること（同じ節の手順1・2）
    - `.claude/skills/mf-api-post/companies.json`に行を足し、`setup-guide.md`の手順で認可する

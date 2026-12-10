@@ -290,6 +290,28 @@ class TestReadCli(unittest.TestCase):
         self.assertIsNone(saved)
         self.assertEqual(api_calls, 0)
 
+    def test_複数のパスは会社の確認1回でout_dirに順に保存する(self):
+        with tempfile.TemporaryDirectory() as od:
+            code, out, _, api_calls = self._run(
+                "/term_settings", extra_args=("/accounts", "--out-dir", od),
+                routes={"/term_settings": {"term_settings": [{"id": 1}]},
+                        "/accounts": {"accounts": [{"id": "a"}, {"id": "b"}]}})
+            self.assertEqual(code, 0)
+            self.assertEqual(api_calls, 3)  # /offices 1回＋2パス
+            with open(os.path.join(od, "02.json"), encoding="utf-8") as f:
+                self.assertEqual(len(json.load(f)["accounts"]), 2)
+            self.assertTrue(os.path.exists(os.path.join(od, "01.json")))
+            self.assertIn("/accounts：2件", out)
+
+    def test_複数のパスでoutは使えない(self):
+        code, out, _, api_calls = self._run("/accounts", extra_args=("/taxes", "--out", "x.json"))
+        self.assertEqual((code, api_calls), (1, 0))
+        self.assertIn("--out-dir", out)
+
+    def test_複数のうち1つでも許可外なら何も読まない(self):
+        code, out, _, api_calls = self._run("/accounts", extra_args=("/users",))
+        self.assertEqual((code, api_calls), (1, 0))
+
     def test_一件取得は保存件数1で出す(self):
         code, out, saved, _ = self._run(
             "/journals/j1", routes={"/journals/j1": {"journal": {"id": "j1"}}})
@@ -412,3 +434,9 @@ class TestSettleSince(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_count_unrealized_only_journals():
+    data = {"journals": [{"is_realized": False}, {"is_realized": True}, {}]}
+    assert mf_cli._count_unrealized(data, "journals") == 1
+    assert mf_cli._count_unrealized(data, "transactions") == 0

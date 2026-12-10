@@ -83,6 +83,17 @@ class TestMatch(unittest.TestCase):
         self.assertEqual(len(mf_settle.matching(items, 2500)), 2)
 
 
+class TestUnrealized(unittest.TestCase):
+    def test_未実現の入金の印は数えない(self):
+        """クラウド請求書の入金の印（is_realized: false）が計上と対になって、未消込を消してはいけない（2026-11-12）。"""
+        mark = jr(533, "2026-10-31", line("a_ar", "s_x", 89999, "credit"))
+        mark["is_realized"] = False
+        js = [jr(1107, "2026-09-30", line("a_ar", "s_x", 89999, "debit")), mark]
+        items = mf_settle.open_items(js, "a_ar", "s_x", "売掛金", since="2026-09-01", combos=True)
+        self.assertEqual([i["number"] for i in items], [1107])
+        self.assertEqual(len(mf_settle.candidate_sets(items, 89999)), 1)
+        self.assertEqual(mf_settle.balance(js, "a_ar", "s_x", "売掛金"), 89999)
+
 if __name__ == "__main__":
     unittest.main()
 
@@ -116,3 +127,61 @@ class TestOpening(unittest.TestCase):
     def test_同額の借方と貸方は打ち消す(self):
         op = self._opening([("debitor", 16908100), ("creditor", 16908100)])
         self.assertEqual(mf_settle.open_items([op], "a_ar", "s", "売掛金", since="2026-05-01"), [])
+
+
+class TestCandidateSets(unittest.TestCase):
+    """まとめ払いの当て方をすべて数える（2026-11-04）。"""
+
+    def items(self, *vals):
+        return [{"number": i, "date": f"2026-09-{i + 1:02d}", "value": v} for i, v in enumerate(vals)]
+
+    def test_同額1件(self):
+        self.assertEqual(len(mf_settle.candidate_sets(self.items(100, 200), 200)), 1)
+
+    def test_組み合わせ(self):
+        sets = mf_settle.candidate_sets(self.items(100, 200, 50), 300)
+        self.assertEqual([[x["value"] for x in c] for c in sets], [[100, 200]])
+
+    def test_同額と組み合わせを両方数える(self):
+        self.assertEqual(len(mf_settle.candidate_sets(self.items(300, 100, 200), 300)), 2)
+
+    def test_5件以上の組み合わせは見ない(self):
+        self.assertEqual(mf_settle.candidate_sets(self.items(10, 10, 10, 10, 10), 50), [])
+
+    def test_0円以下は空(self):
+        self.assertEqual(mf_settle.candidate_sets(self.items(0), 0), [])
+
+
+class TestOpenItemsCombos(unittest.TestCase):
+    def journals(self, incs, decs):
+        out = []
+        for n, (d, v) in enumerate(incs):
+            out.append({"number": n, "transaction_date": d, "branches": [
+                {"debitor": {"account_id": "ar", "sub_account_id": "s", "value": v}}]})
+        for n, (d, v) in enumerate(decs):
+            out.append({"number": 100 + n, "transaction_date": d, "branches": [
+                {"creditor": {"account_id": "ar", "sub_account_id": "s", "value": v}}]})
+        return out
+
+    def test_1通りのまとめ払いは消す(self):
+        j = self.journals([("2026-09-01", 100), ("2026-09-02", 200), ("2026-09-03", 70)], [("2026-09-10", 300)])
+        got = mf_settle.open_items(j, "ar", "s", "売掛金", since="2026-01-01", combos=True)
+        self.assertEqual([i["value"] for i in got], [70])
+
+    def test_当て方が複数なら消さない(self):
+        j = self.journals([("2026-09-01", 100), ("2026-09-02", 200), ("2026-09-03", 150), ("2026-09-04", 150)],
+                          [("2026-09-10", 300)])
+        got = mf_settle.open_items(j, "ar", "s", "売掛金", since="2026-01-01", combos=True)
+        self.assertEqual(len(got), 4)
+
+    def test_設定が無ければ今までどおり(self):
+        j = self.journals([("2026-09-01", 100), ("2026-09-02", 200)], [("2026-09-10", 300)])
+        got = mf_settle.open_items(j, "ar", "s", "売掛金", since="2026-01-01")
+        self.assertEqual(len(got), 2)
+
+
+class TestCandidateSetsLimit(unittest.TestCase):
+    def test_数えきれないときは1通りにしない(self):
+        items = [{"number": i, "date": "2026-09-01", "value": 1} for i in range(mf_settle.COMBO_HEAD + 1)]
+        items.append({"number": 99, "date": "2026-09-01", "value": 500})
+        self.assertEqual(len(mf_settle.candidate_sets(items, 500)), 2)

@@ -124,6 +124,73 @@ class TestHasSalaryJournal(unittest.TestCase):
         with mock.patch.object(payroll_check.freee_api, "api_call", side_effect=fake):
             self.assertTrue(payroll_check.has_salary_journal("t", 1, 2026, 8))
 
+    def test_101件目以降の振替伝票も見る(self):
+        # 1ページ目（100件）しか見ず「仕訳なし」と誤報していた
+        page1 = [{"details": [{"account_item_id": 99}]}] * 100
+        page2 = [{"details": [{"account_item_id": 10}]}]
+
+        def fake(token, cid, method, path, json_body=None):
+            if "/account_items" in path:
+                return {"account_items": [{"id": 10, "name": "役員報酬"}]}
+            if "/manual_journals" in path:
+                return {"manual_journals": page2 if "offset=100" in path else page1}
+            if "/deals" in path:
+                return {"deals": []}
+            raise AssertionError(path)
+        with mock.patch.object(payroll_check.freee_api, "api_call", side_effect=fake):
+            self.assertTrue(payroll_check.has_salary_journal("t", 1, 2026, 8))
+
+    def test_取引は給与の科目で絞る(self):
+        paths = []
+
+        def fake(token, cid, method, path, json_body=None):
+            if "/account_items" in path:
+                return {"account_items": [{"id": 10, "name": "役員報酬"}]}
+            paths.append(path)
+            if "/deals" in path:
+                return {"deals": [{"details": [{"account_item_id": 10}]}]}
+            return {"manual_journals": []}
+        with mock.patch.object(payroll_check.freee_api, "api_call", side_effect=fake):
+            self.assertTrue(payroll_check.has_salary_journal("t", 1, 2026, 8))
+        self.assertTrue(any("account_item_id=10" in p for p in paths if "/deals" in p))
+
+    def test_締め日の日付の取引だけを見る(self):
+        st = [{"closing_date": "2026-10-31", "pay_date": "2026-11-30"}]
+        self.assertEqual(payroll_check.target_dates(st), {"2026-10-31"})
+        self.assertEqual(payroll_check.target_dates([{"pay_date": "2026-11-30"}]), {"2026-11-30"})
+        self.assertEqual(payroll_check.target_dates([{"closing_date": "2026-10-99", "pay_date": "2026/9/30"}]), set())
+
+        def fake_with(deals):
+            def fake(token, cid, method, path, json_body=None):
+                if "/account_items" in path:
+                    return {"account_items": [{"id": 10, "name": "役員報酬"}]}
+                return {"deals": deals} if "/deals" in path else {"manual_journals": []}
+            return fake
+        ok = [{"issue_date": "2026-10-31", "details": [{"account_item_id": 10}]}]
+        other = [{"issue_date": "2026-11-30", "details": [{"account_item_id": 10}]}]  # 支給日の取引（別の支給回の締め日）
+        with mock.patch.object(payroll_check.freee_api, "api_call", side_effect=fake_with(ok)):
+            self.assertTrue(payroll_check.has_salary_journal("t", 1, 2026, 11, st))
+        with mock.patch.object(payroll_check.freee_api, "api_call", side_effect=fake_with(other)):
+            self.assertFalse(payroll_check.has_salary_journal("t", 1, 2026, 11, st))
+
+    def test_締め日が複数ならすべての日に伝票が要る(self):
+        st = [{"closing_date": "2026-10-15", "pay_date": "2026-11-30"},
+              {"closing_date": "2026-10-31", "pay_date": "2026-11-30"}]
+        self.assertEqual(payroll_check.target_dates(st), {"2026-10-15", "2026-10-31"})
+
+        def fake_with(deals):
+            def fake(token, cid, method, path, json_body=None):
+                if "/account_items" in path:
+                    return {"account_items": [{"id": 10, "name": "役員報酬"}]}
+                return {"deals": deals} if "/deals" in path else {"manual_journals": []}
+            return fake
+        one = [{"issue_date": "2026-10-31", "details": [{"account_item_id": 10}]}]
+        both = one + [{"issue_date": "2026-10-15", "details": [{"account_item_id": 10}]}]
+        with mock.patch.object(payroll_check.freee_api, "api_call", side_effect=fake_with(one)):
+            self.assertFalse(payroll_check.has_salary_journal("t", 1, 2026, 11, st))
+        with mock.patch.object(payroll_check.freee_api, "api_call", side_effect=fake_with(both)):
+            self.assertTrue(payroll_check.has_salary_journal("t", 1, 2026, 11, st))
+
     def test_not_found(self):
         fake = self._fake_api(
             journals=[], deals=[{"details": [{"account_item_id": 99}]}],

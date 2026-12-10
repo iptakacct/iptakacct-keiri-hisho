@@ -261,6 +261,15 @@ class TestApiCall(unittest.TestCase):
         self.assertIn("company_id=100001", sent_request.full_url)
         self.assertEqual(sent_request.get_header("Authorization"), "Bearer token-1")
 
+    @mock.patch("freee_api.urllib.request.urlopen")
+    def test_company_query_false_keeps_company_id_out_of_url(self, mock_urlopen):
+        mock_urlopen.return_value = _fake_response({})
+        api_call("token-1", 5, "POST", "/api/1/user_matchers/apply",
+                 {"company_id": 5, "wallet_txn_ids": [1]}, company_query=False)
+        sent_request = mock_urlopen.call_args[0][0]
+        self.assertNotIn("company_id", sent_request.full_url)
+        self.assertEqual(json.loads(sent_request.data)["company_id"], 5)
+
 
 if __name__ == "__main__":
     unittest.main()

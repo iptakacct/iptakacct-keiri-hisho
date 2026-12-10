@@ -7,8 +7,7 @@ freee_cli.py（monitorサブコマンド）が担当する。運用方針は
 
 検知するもの（会社ごと）：
 1. 未処理明細の滞留：status=1（消込待ち）の明細のうち min_days 以上経過したもの
-2. 初めて見る摘要パターン：正規化した摘要が状態ファイルの known_patterns に無いもの
-   （accounting-rules.md に確立パターンとして追記する候補）
+2. （廃止）初めて見る摘要パターン → 毎週のルール候補（freee_cli.py rule-candidates --weekly）へ置き換え
 3. ファイルボックスの未添付証憑：どの取引にも紐づいていない receipts。メタデータ
    （金額・日付）があるものは、証憑なしの取引と金額一致・日付近傍で「添付候補」を出す
 4. 口座連携の異常：walletables に同期状態の項目があり、かつ synced でないもの、および
@@ -186,12 +185,8 @@ def build_company_report(company_name, stale, new_patterns, unattached, candidat
         if len(new_stale) > max_lines:
             lines.append(f"    - …他{len(new_stale) - max_lines}件")
 
-    fresh_patterns = [p for p in new_patterns if p["pattern"] not in known]
-    if fresh_patterns:
-        lines.append(f"• 初めて見る摘要パターン：{len(fresh_patterns)}件（accounting-rules.md への追記候補）")
-        for p in fresh_patterns[:max_lines]:
-            s = p["sample"]
-            lines.append(f"    - 「{s.get('description')}」 {s.get('date')} {_fmt_amount(s.get('amount'))}（{p['count']}件）")
+    # 「初めて見る摘要パターン」は毎週のルール候補（freee_cli.py rule-candidates --weekly）へ置き換えた。
+    # known_patterns は引き続き覚えておく（置き換え前に戻すときに、溜まった分が一度に出ないように）
 
     candidate_by_receipt = {c["receipt"].get("id"): c["deals"] for c in candidates}
     new_unattached = [r for r in unattached if r.get("id") not in reported_receipt]
@@ -216,11 +211,12 @@ def build_company_report(company_name, stale, new_patterns, unattached, candidat
         lines.append(f"• 口座連携の異常（要確認）：{names}")
         lines.append("    - freee画面「口座」の最終同期日時を確認し、必要なら口座ごとの「同期」を押してください（連携切れなら再認証）")
 
-    new_state = {
+    new_state = dict(state)  # rule_candidates など、監視以外が持つ項目を消さない
+    new_state.update({
         "reported_txn_ids": sorted(reported_txn | {t.get("id") for t in stale if t.get("id") is not None}),
         "reported_receipt_ids": sorted(reported_receipt | {r.get("id") for r in unattached if r.get("id") is not None}),
         "known_patterns": sorted(known | {p["pattern"] for p in new_patterns}),
-    }
+    })
     if not lines:
         return {"text": None, "state": new_state}
     text = f"*{company_name}*\n" + "\n".join(lines)

@@ -370,5 +370,56 @@ class TestInterest(unittest.TestCase):
         self.assertIn("interest NG", log_content)
 
 
+
+class TestMonitorSkipsDealsWithoutReceipts(unittest.TestCase):
+    """証憑のチェックを止めた会社では、取引（証憑の照合にしか使わない）を取らない。"""
+
+    def _run(self, receipts_enabled):
+        import freee_cli
+        paths = []
+
+        def call(token, company_id, method, path, json_body=None):
+            paths.append(path)
+            key = path.split("?")[0].rsplit("/", 1)[1]
+            return {key: []}
+
+        with tempfile.TemporaryDirectory() as repo_root:
+            companies_json = _write_companies_json(repo_root)
+            with open(companies_json, encoding="utf-8") as f:
+                cfg = json.load(f)
+            cfg["companies"][0]["monitor"] = {"enabled": True, "receipts": receipts_enabled}
+            with open(companies_json, "w", encoding="utf-8") as f:
+                json.dump(cfg, f, ensure_ascii=False)
+            args = argparse.Namespace(companies_json=companies_json, repo_root=repo_root, dry_run=True,
+                                      days=90, min_days=3, stall_days=30, deal_days=365, read_limit=10)
+            with mock.patch("freee_api.ensure_access_token", return_value="t"), \
+                 mock.patch("freee_api.api_call", side_effect=call), \
+                 contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                freee_cli.cmd_monitor(args)
+        return paths
+
+    def test_報告が無い会社は何も出さない(self):
+        import freee_cli
+        out = io.StringIO()
+
+        def call(token, company_id, method, path, json_body=None):
+            return {path.split("?")[0].rsplit("/", 1)[1]: []}
+
+        with tempfile.TemporaryDirectory() as repo_root:
+            args = argparse.Namespace(companies_json=_write_companies_json(repo_root), repo_root=repo_root,
+                                      dry_run=True, days=90, min_days=3, stall_days=30, deal_days=365, read_limit=10)
+            with mock.patch("freee_api.ensure_access_token", return_value="t"), \
+                 mock.patch("freee_api.api_call", side_effect=call), \
+                 contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(freee_cli.cmd_monitor(args), 0)
+        self.assertEqual(out.getvalue().strip(), "")
+
+    def test_証憑のチェックが無効なら取引を取らない(self):
+        self.assertFalse(any(p.startswith("/api/1/deals") for p in self._run(False)))
+
+    def test_証憑のチェックが有効なら取引を取る(self):
+        self.assertTrue(any(p.startswith("/api/1/deals") for p in self._run(True)))
+
+
 if __name__ == "__main__":
     unittest.main()

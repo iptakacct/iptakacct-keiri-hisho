@@ -314,6 +314,50 @@ def check_negative_balance(bs_balances, target_account_names=TARGET_BS_ACCOUNTS)
     return findings
 
 
+OFFICER_LOAN_ACCOUNTS = ("役員貸付金", "役員借入金", "役員短期借入金", "役員長期借入金")
+
+
+def _officer_rows(rows, patterns=OFFICER_LOAN_ACCOUNTS):
+    return [r for r in rows or [] if r.get("account_item_id") is not None
+            and any(p in (r.get("account_item_name") or "") for p in patterns)]
+
+
+def build_officer_loan_section(ytd_rows, month_rows, patterns=OFFICER_LOAN_ACCOUNTS):
+    """「役員との貸借」の節。
+
+    freeeは補助科目の代わりに取引先で役員を分けるので、取引先ごとに当月の借方・貸方と、
+    科目ごとの月末残高を並べる。
+    ytd_rows: 期首〜月末の trial_bs（月末残高に使う）。month_rows: 月初〜月末の trial_bs（当月の借方・貸方に使う。
+    期首から取らないと残高は月内の純増減になるが、借方・貸方の合計は当月分として正しい）。
+    動きも残高も無ければ空文字（節を出さない）。"""
+    moves = []
+    for r in _officer_rows(month_rows, patterns):
+        parts = [p for p in r.get("partners") or [] if p.get("debit_amount") or p.get("credit_amount")]
+        for p in parts:
+            moves.append((r["account_item_name"], p.get("name") or "取引先なし",
+                          int(p.get("debit_amount") or 0), int(p.get("credit_amount") or 0)))
+        # 取引先の内訳に入っていない分（取引先を付けずに登録した行など）は差額として出す
+        rest_dr = int(r.get("debit_amount") or 0) - sum(int(p.get("debit_amount") or 0) for p in parts)
+        rest_cr = int(r.get("credit_amount") or 0) - sum(int(p.get("credit_amount") or 0) for p in parts)
+        if rest_dr or rest_cr:
+            moves.append((r["account_item_name"], "取引先なし" if not parts else "取引先の内訳にない分",
+                          rest_dr, rest_cr))
+    balances = {r["account_item_name"]: int(r.get("closing_balance") or 0) for r in _officer_rows(ytd_rows, patterns)}
+    if not moves and not any(balances.values()):
+        return ""
+    lines = ["## 役員との貸借", "",
+             "会社と役員の貸し借りは、残高の動きをここで毎月確かめてください。", "",
+             "| 科目 | 取引先 | 当月 借方 | 当月 貸方 |", "|---|---|---|---|"]
+    for acc, who, dr, cr in sorted(moves):
+        lines.append(f"| {acc} | {who} | {dr:,}円 | {cr:,}円 |")
+    if not moves:
+        lines.append("| （当月の動きなし） | | | |")
+    lines += ["", "| 科目 | 月末残高 |", "|---|---|"]
+    for acc in sorted(set(balances) | {m[0] for m in moves}):
+        lines.append(f"| {acc} | {balances.get(acc, 0):,}円 |")
+    return "\n".join(lines)
+
+
 def collect_account_item_names(rows, into=None):
     """trial_pl/trial_bsの"balances"配列から、{account_item_id: account_item_name}を
     集める（集計行=account_item_idを持たない行は無視）。既に取得済みのデータを
@@ -651,6 +695,7 @@ def run_monthly_check(api_call, token, company_id, company_name, target_month, c
     except Exception as e:
         errors.append(f"勘定科目の増減チェック: {e}")
 
+    bs_balances = None
     try:
         fiscal_year_start = fetch_fiscal_year_start(api_call, token, company_id, target_month)
         bs_balances = fetch_trial_bs_for_month(
@@ -673,7 +718,20 @@ def run_monthly_check(api_call, token, company_id, company_name, target_month, c
             errors.append(f"取引先名の取得（表示用）: {e}")
     resolve_finding_names(findings, account_item_names, partner_names)
 
-    return build_report(target_month, company_name, findings, errors=errors)
+    report = build_report(target_month, company_name, findings, errors=errors)
+    if bs_balances is not None and _officer_rows(bs_balances):
+        try:
+            start, end = month_bounds(target_month)
+            month_rows = api_call(
+                token, company_id, "GET",
+                f"/api/1/reports/trial_bs?start_date={start}&end_date={end}&breakdown_display_type=partner",
+            )["trial_bs"]["balances"]
+            officer = build_officer_loan_section(bs_balances, month_rows)
+        except Exception as e:  # この節が壊れても他の結果は出す
+            officer = f"## 役員との貸借\n\n集計に失敗しました（{e}）。"
+        if officer:
+            report = report.rstrip("\n") + "\n\n" + officer
+    return report
 
 
 MANUAL_SECTION_MARKER = (

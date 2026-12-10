@@ -168,7 +168,7 @@ class TestReportAndState(unittest.TestCase):
         self.assertIn("未処理明細", text)
         self.assertIn("新規1件", text)          # txn 2 のみ新規
         self.assertIn("残2件", text)            # 未処理は合計2件
-        self.assertIn("初めて見る摘要", text)
+        self.assertNotIn("初めて見る摘要", text)  # 毎週のルール候補に置き換え
         self.assertIn("未添付の証憑", text)
         self.assertIn("取引ID 5", text)
         self.assertIn("Bカード", text)
@@ -176,6 +176,14 @@ class TestReportAndState(unittest.TestCase):
         self.assertEqual(sorted(new_state["reported_txn_ids"]), [1, 2])
         self.assertEqual(new_state["reported_receipt_ids"], [10])
         self.assertIn("B", new_state["known_patterns"])
+
+    def test_state_keeps_rule_candidates(self):
+        state = {"reported_txn_ids": [], "reported_receipt_ids": [], "known_patterns": [],
+                 "rule_candidates": {"k": {"shown": "2026-11-02", "status": "shown", "reshown": False}}}
+        result = freee_monitor.build_company_report(
+            company_name="テスト社", stale=[], new_patterns=[], unattached=[], candidates=[], sync_issues=[],
+            state=state)
+        self.assertEqual(result["state"]["rule_candidates"], state["rule_candidates"])
 
     def test_previously_reported_receipt_is_not_reported_again(self):
         unattached = [_receipt(10)]

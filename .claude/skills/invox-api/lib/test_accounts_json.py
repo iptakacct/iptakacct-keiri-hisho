@@ -32,6 +32,13 @@ class TestAccountsJsonSchema(unittest.TestCase):
         names = [a["name"] for a in config["accounts"]]
         self.assertIn("サンプルA", names)
 
+    def test_全アカウントの通知先チャンネルが指定されている(self):
+        # 会社を足すときは通知先のチャンネルを必ず決める（全体チャンネルに他社の話を混ぜない）
+        with open(ACCOUNTS_JSON_PATH, "r", encoding="utf-8") as f:
+            config = json.load(f)
+        for a in config["accounts"]:
+            self.assertTrue((a.get("slack_channel") or "").strip(), a["name"])
+
 
 if __name__ == "__main__":
     unittest.main()
